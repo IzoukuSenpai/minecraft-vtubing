@@ -10,5 +10,6 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
 thiserror = "2.0.21"
