@@ -205,21 +205,135 @@ mod tests {
         }
     }
 
+    /// Luma attendu (BT.601 limitee) d'une couleur RGB, formule du brief.
+    fn y_rgb(c: [u8; 3]) -> u8 {
+        let (r, g, b) = (i32::from(c[0]), i32::from(c[1]), i32::from(c[2]));
+        u8::try_from(16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)).unwrap()
+    }
+
+    // Geometrie a 1280x720 (derivee des formules de `shade`) :
+    // texte : c = 7, tx = 286, ty = 302 ; glyphe i, colonne k : x = 286 + (6i + k) * 7.
+    // logo : cell = 25, origine (540, 72) ; pause : barres x 573..618 et 662..707, y 446..590.
+    const W: usize = 1280;
+    const H: usize = 720;
+
+    fn y_at(v: &[u8], x: usize, y: usize) -> u8 {
+        v[y * W + x]
+    }
+
+    /// Pixel (centre de case) du glyphe `gi`, colonne `col`, ligne `row` de la police.
+    fn glyph_px(v: &[u8], gi: usize, col: usize, row: usize) -> u8 {
+        y_at(v, 286 + (gi * 6 + col) * 7 + 3, 302 + row * 7 + 3)
+    }
+
+    fn logo_px(v: &[u8], col: usize, row: usize) -> u8 {
+        y_at(v, 540 + col * 25 + 12, 72 + row * 25 + 12)
+    }
+
     #[test]
     fn placeholder_is_upright() {
-        let (w, h) = (1280usize, 720usize);
-        let v = render(w as u32, h as u32);
-        let bright = |x0: usize, x1: usize, y0: usize, y1: usize| {
-            (y0..y1)
-                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-                .filter(|&(x, y)| v[y * w + x] > 200)
-                .count()
-        };
-        // Ligne de texte : bande 0.42h..0.52h, au centre, dans la moitie superieure.
-        let text = bright(w / 5, w * 4 / 5, h * 42 / 100, h / 2);
-        assert!(text > 500, "texte absent de la bande attendue : {text}");
-        // Rien de clair dans la meme bande miroir (moitie inferieure, 0.50h..0.58h) au-dessus du symbole pause.
-        let mirrored = bright(w / 5, w * 4 / 5, h / 2, h * 58 / 100);
-        assert_eq!(mirrored, 0);
+        let v = render(W as u32, H as u32);
+        let on = y_rgb(TEXT);
+        let off = y_rgb(BG);
+        let set = |gi: usize, col: usize, row: usize| glyph_px(&v, gi, col, row) == on;
+        let clear = |gi: usize, col: usize, row: usize| glyph_px(&v, gi, col, row) == off;
+
+        // 'M' (glyphe 0) : lignes 10001 / 11011 / 10101 -> pas de miroir ni de retournement
+        // (le haut a deux montants et un creux au centre, le centre est plein en ligne 2).
+        assert!(set(0, 0, 0) && set(0, 4, 0) && clear(0, 2, 0));
+        assert!(set(0, 1, 1) && set(0, 3, 1) && clear(0, 2, 1));
+        assert!(set(0, 2, 2) && clear(0, 1, 2));
+        // 'F' (glyphe 7) : barre pleine en haut, barre de 4 colonnes en ligne 3, tige a gauche.
+        for col in 0..5 {
+            assert!(set(7, col, 0), "F haut col {col}");
+        }
+        assert!(set(7, 0, 1) && clear(7, 1, 1) && clear(7, 4, 1));
+        for col in 0..4 {
+            assert!(set(7, col, 3), "F milieu col {col}");
+        }
+        assert!(clear(7, 4, 3));
+        assert!(set(7, 0, 6) && clear(7, 1, 6) && clear(7, 4, 6)); // pas de barre en bas
+                                                                   // 'T' (glyphe 8) : barre en haut, tige au centre, rien aux bords en bas.
+        assert!(set(8, 0, 0) && set(8, 4, 0) && set(8, 2, 6) && clear(8, 0, 6) && clear(8, 4, 6));
+        // 'G' (glyphe 16, dernier) : ligne 3 = 10111 -> col 1 vide, col 2 pleine.
+        assert!(set(16, 0, 3) && clear(16, 1, 3) && set(16, 2, 3) && set(16, 4, 3));
+        // L'espace (glyphe 9) est vide, le texte lit de gauche a droite : 'M' est a gauche.
+        assert!(clear(9, 0, 0) && clear(9, 2, 3));
+        let first_bright_x = (0..W).find(|&x| (302..351).any(|y| y_at(&v, x, y) == on));
+        assert_eq!(first_bright_x, Some(286));
+
+        // Logo (haut) : ligne 0 toute verte, ligne 7 avec deux trous (fond) en colonnes 2 et 5,
+        // yeux sombres lignes 2-3 colonnes 1-2 et 4-5.
+        let green = y_rgb(GREEN);
+        let dark = y_rgb(DARK);
+        assert_ne!(green, dark);
+        for col in 0..8 {
+            assert_eq!(logo_px(&v, col, 0), green, "logo ligne 0 col {col}");
+        }
+        assert_eq!(logo_px(&v, 0, 7), green);
+        assert_eq!(logo_px(&v, 2, 7), off);
+        assert_eq!(logo_px(&v, 5, 7), off);
+        assert_eq!(logo_px(&v, 1, 2), dark);
+        assert_eq!(logo_px(&v, 3, 2), green);
+        assert_eq!(logo_px(&v, 3, 4), dark); // bouche "gggddggg" : colonnes 3 et 4
+        assert_eq!(logo_px(&v, 0, 4), green);
+
+        // Pause (bas) : deux barres de 45 px, entre les deux le fond ; au-dessus et en
+        // dessous de la plage verticale 446..590 le fond.
+        let pause = y_rgb(PAUSE);
+        assert_eq!(y_at(&v, 590, 500), pause);
+        assert_eq!(y_at(&v, 680, 500), pause);
+        assert_eq!(y_at(&v, 640, 500), off);
+        assert_eq!(y_at(&v, 590, 440), off);
+        assert_eq!(y_at(&v, 590, 595), off);
+        assert_eq!(y_at(&v, 590, 446), pause);
+        assert_eq!(y_at(&v, 590, 589), pause);
+    }
+
+    #[test]
+    fn placeholder_is_stable_on_small_and_odd_aspect_sizes() {
+        for (w, h) in [(2, 2), (16, 16), (18, 34), (64, 2), (4096, 2), (2, 4096)] {
+            let v = render(w, h);
+            assert_eq!(v.len(), nv12_len(w, h).unwrap());
+        }
+    }
+
+    /// Affichage ASCII de la luma, a regarder a l'oeil :
+    /// `cargo test -p mcv-nv12 -- --ignored --nocapture ascii_dump`.
+    /// Partie 1 : image entiere (1 caractere = 10 x 20 pixels, maximum de la cellule).
+    /// Partie 2 : bande du texte, 1 caractere = 1 case de police (7 x 7 pixels).
+    #[test]
+    #[ignore]
+    fn ascii_dump() {
+        let v = render(W as u32, H as u32);
+        let ramp: Vec<char> = " .:-=+*#%@".chars().collect();
+        let shade = |m: u8| ramp[usize::from(m.saturating_sub(16)) * (ramp.len() - 1) / 219];
+        for y in (0..H).step_by(20) {
+            let line: String = (0..W)
+                .step_by(10)
+                .map(|x| {
+                    let m = (y..y + 20)
+                        .flat_map(|yy| (x..x + 10).map(move |xx| (xx, yy)))
+                        .map(|(xx, yy)| y_at(&v, xx, yy))
+                        .max()
+                        .unwrap_or(0);
+                    shade(m)
+                })
+                .collect();
+            println!("{}", line.trim_end());
+        }
+        println!("--- texte (1 caractere = 1 case de police) ---");
+        for row in 0..7 {
+            let line: String = (0..101)
+                .map(|col| {
+                    if glyph_px(&v, 0, col, row) > 128 {
+                        '#'
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            println!("{line}");
+        }
     }
 }
