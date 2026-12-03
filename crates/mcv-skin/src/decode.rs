@@ -1,11 +1,108 @@
 use crate::{Skin, SkinError, SkinModel, MAX_SKIN_BYTES, SKIN_SIZE};
+use image::{ImageFormat, ImageReader};
+use std::io::Cursor;
 
-pub fn decode_skin_png(_bytes: &[u8], _model: Option<SkinModel>) -> Result<Skin, SkinError> {
-    todo!()
+const ROW_BYTES: usize = SKIN_SIZE as usize * 4;
+const SKIN_BYTES: usize = ROW_BYTES * SKIN_SIZE as usize;
+
+/// Decode un skin PNG (64x64 ou 64x32) en RGBA 64x64.
+///
+/// La taille est controlee avant tout, puis les dimensions sont lues dans
+/// l'en-tete avant le decodage complet. Le format est force a PNG.
+pub fn decode_skin_png(bytes: &[u8], model: Option<SkinModel>) -> Result<Skin, SkinError> {
+    if bytes.len() > MAX_SKIN_BYTES {
+        return Err(SkinError::TooLarge);
+    }
+
+    let (w, h) = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
+        .into_dimensions()
+        .map_err(|_| SkinError::NotPng)?;
+    if w != SKIN_SIZE || (h != SKIN_SIZE && h != SKIN_SIZE / 2) {
+        return Err(SkinError::BadDimensions(w, h));
+    }
+
+    let img = image::load_from_memory_with_format(bytes, ImageFormat::Png)
+        .map_err(|_| SkinError::NotPng)?
+        .into_rgba8();
+    if img.width() != w || img.height() != h {
+        return Err(SkinError::NotPng);
+    }
+
+    let mut rgba = vec![0u8; SKIN_BYTES];
+    let raw = img.as_raw();
+    rgba[..raw.len()].copy_from_slice(raw);
+
+    let legacy = h == SKIN_SIZE / 2;
+    if legacy {
+        // Bras droit (40,16) -> bras gauche (32,48), jambe droite (0,16) -> jambe gauche (16,48).
+        mirror_limb(&mut rgba, 40, 16, 32, 48);
+        mirror_limb(&mut rgba, 0, 16, 16, 48);
+    }
+
+    let detected = if !legacy && rgba[(20 * SKIN_SIZE as usize + 54) * 4 + 3] == 0 {
+        SkinModel::Slim
+    } else {
+        SkinModel::Classic
+    };
+
+    Ok(Skin {
+        rgba,
+        model: model.unwrap_or(detected),
+    })
 }
 
+/// Copie un membre 16x16 avec miroir horizontal face par face.
+///
+/// Les faces droite et gauche du membre sont echangees pour que la copie
+/// soit un vrai miroir.
+fn mirror_limb(rgba: &mut [u8], sx: usize, sy: usize, dx: usize, dy: usize) {
+    // (x, y, largeur, hauteur) relatifs au membre, et face de destination.
+    const FACES: [((usize, usize, usize, usize), (usize, usize)); 6] = [
+        ((4, 0, 4, 4), (4, 0)),    // dessus
+        ((8, 0, 4, 4), (8, 0)),    // dessous
+        ((0, 4, 4, 12), (8, 4)),   // droite -> gauche
+        ((4, 4, 4, 12), (4, 4)),   // devant
+        ((8, 4, 4, 12), (0, 4)),   // gauche -> droite
+        ((12, 4, 4, 12), (12, 4)), // derriere
+    ];
+    for ((fx, fy, fw, fh), (tx, ty)) in FACES {
+        for row in 0..fh {
+            for col in 0..fw {
+                let src = ((sy + fy + row) * SKIN_SIZE as usize + sx + fx + col) * 4;
+                let dst = ((dy + ty + row) * SKIN_SIZE as usize + dx + tx + (fw - 1 - col)) * 4;
+                let px: [u8; 4] = rgba[src..src + 4].try_into().unwrap();
+                rgba[dst..dst + 4].copy_from_slice(&px);
+            }
+        }
+    }
+}
+
+/// Skin de secours uni, genere par le code (sans seconde couche).
 pub fn fallback_skin() -> Skin {
-    todo!()
+    const SKIN_TONE: [u8; 4] = [232, 190, 150, 255];
+    const AZUR_BLUE: [u8; 4] = [0x1E, 0x90, 0xFF, 255];
+    const DARK_GRAY: [u8; 4] = [60, 60, 66, 255];
+
+    let mut rgba = vec![0u8; SKIN_BYTES];
+    let mut fill = |x: usize, y: usize, w: usize, h: usize, c: [u8; 4]| {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                let i = (yy * SKIN_SIZE as usize + xx) * 4;
+                rgba[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    };
+    fill(0, 0, 32, 16, SKIN_TONE); // tete
+    fill(16, 16, 24, 16, AZUR_BLUE); // buste
+    fill(40, 16, 16, 16, SKIN_TONE); // bras droit
+    fill(32, 48, 16, 16, SKIN_TONE); // bras gauche
+    fill(0, 16, 16, 16, DARK_GRAY); // jambe droite
+    fill(16, 48, 16, 16, DARK_GRAY); // jambe gauche
+
+    Skin {
+        rgba,
+        model: SkinModel::Classic,
+    }
 }
 
 #[cfg(test)]
