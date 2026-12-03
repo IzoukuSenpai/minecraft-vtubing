@@ -56,16 +56,17 @@ pub fn decode_skin_png(bytes: &[u8], model: Option<SkinModel>) -> Result<Skin, S
 /// Les faces droite et gauche du membre sont echangees pour que la copie
 /// soit un vrai miroir.
 fn mirror_limb(rgba: &mut [u8], sx: usize, sy: usize, dx: usize, dy: usize) {
-    // (x, y, largeur, hauteur) relatifs au membre, et face de destination.
-    const FACES: [((usize, usize, usize, usize), (usize, usize)); 6] = [
-        ((4, 0, 4, 4), (4, 0)),    // dessus
-        ((8, 0, 4, 4), (8, 0)),    // dessous
-        ((0, 4, 4, 12), (8, 4)),   // droite -> gauche
-        ((4, 4, 4, 12), (4, 4)),   // devant
-        ((8, 4, 4, 12), (0, 4)),   // gauche -> droite
-        ((12, 4, 4, 12), (12, 4)), // derriere
+    // (x, y, largeur, hauteur) de la face source, puis (x, y) de destination.
+    type Face = (usize, usize, usize, usize, usize, usize);
+    const FACES: [Face; 6] = [
+        (4, 0, 4, 4, 4, 0),    // dessus
+        (8, 0, 4, 4, 8, 0),    // dessous
+        (0, 4, 4, 12, 8, 4),   // droite -> gauche
+        (4, 4, 4, 12, 4, 4),   // devant
+        (8, 4, 4, 12, 0, 4),   // gauche -> droite
+        (12, 4, 4, 12, 12, 4), // derriere
     ];
-    for ((fx, fy, fw, fh), (tx, ty)) in FACES {
+    for (fx, fy, fw, fh, tx, ty) in FACES {
         for row in 0..fh {
             for col in 0..fw {
                 let src = ((sy + fy + row) * SKIN_SIZE as usize + sx + fx + col) * 4;
