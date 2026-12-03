@@ -1,12 +1,15 @@
 //! Decor : decodage des images de fond (entree non fiable) et decor par defaut.
 
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 
 /// Cote maximal accepte pour une image de fond.
 pub const MAX_BACKGROUND_DIM: u32 = 8192;
 
-/// Image de fond en RGBA 8 bits.
+/// Allocation maximale du decodeur (300 Mio).
+const MAX_DECODER_ALLOC: u64 = 300 * 1024 * 1024;
+
+/// Image de fond en RGBA 8 bits (le canal alpha est ignore au rendu).
 #[derive(Debug, Clone)]
 pub struct Background {
     pub rgba: Vec<u8>,
@@ -27,22 +30,35 @@ pub enum RenderError {
 /// Decode un decor PNG ou JPEG (entree non fiable).
 ///
 /// Le format est detecte par les octets d'en-tete, les dimensions sont lues
-/// avant tout decodage des pixels et les limites d'allocation du decodeur sont
-/// actives (512 Mio par defaut dans `image`).
+/// avant tout decodage des pixels, et le decodeur est limite en dimensions
+/// (8192) et en allocation (300 Mio).
 pub fn decode_background(bytes: &[u8]) -> Result<Background, RenderError> {
     let format = detect_format(bytes).ok_or(RenderError::UnsupportedFormat)?;
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(Limits::default());
-    let decoder = reader
-        .into_decoder()
+    // Premiere lecture, sans limite : l'en-tete seul donne les dimensions (pour `TooLarge`).
+    let mut probe = ImageReader::with_format(Cursor::new(bytes), format);
+    probe.no_limits();
+    let (width, height) = probe
+        .into_dimensions()
         .map_err(|_| RenderError::InvalidImage)?;
-    let (width, height) = decoder.dimensions();
     if width > MAX_BACKGROUND_DIM || height > MAX_BACKGROUND_DIM {
         return Err(RenderError::TooLarge(width, height));
     }
     if width == 0 || height == 0 {
         return Err(RenderError::InvalidImage);
     }
+    // Un JPEG tronque est decode en partie sans erreur : exiger le marqueur de fin (EOI).
+    if format == ImageFormat::Jpeg && !has_jpeg_eoi(bytes) {
+        return Err(RenderError::InvalidImage);
+    }
+    let mut limits = Limits::no_limits();
+    limits.max_image_width = Some(MAX_BACKGROUND_DIM);
+    limits.max_image_height = Some(MAX_BACKGROUND_DIM);
+    limits.max_alloc = Some(MAX_DECODER_ALLOC);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|_| RenderError::InvalidImage)?;
     let image = DynamicImage::from_decoder(decoder).map_err(|_| RenderError::InvalidImage)?;
     let rgba = image.into_rgba8();
     if rgba.dimensions() != (width, height) {
@@ -53,6 +69,11 @@ pub fn decode_background(bytes: &[u8]) -> Result<Background, RenderError> {
         width,
         height,
     })
+}
+
+fn has_jpeg_eoi(bytes: &[u8]) -> bool {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    bytes[..end].ends_with(&[0xFF, 0xD9])
 }
 
 fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
@@ -165,6 +186,20 @@ mod tests {
                     Err(RenderError::InvalidImage)
                 ),
                 "len {len}"
+            );
+        }
+        // JPEG tronque (sans marqueur de fin).
+        let raw: Vec<u8> = (0..32 * 32 * 3).map(|i| (i * 37 % 251) as u8).collect();
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_raw(32, 32, raw).unwrap());
+        let jpeg = encode(img, ImageFormat::Jpeg);
+        assert!(decode_background(&jpeg).is_ok());
+        for len in [jpeg.len() / 2, jpeg.len() * 3 / 4, jpeg.len() - 2] {
+            assert!(
+                matches!(
+                    decode_background(&jpeg[..len]),
+                    Err(RenderError::InvalidImage)
+                ),
+                "jpeg len {len}"
             );
         }
     }

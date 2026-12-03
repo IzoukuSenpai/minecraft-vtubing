@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{gpu, read_pixels, Gpu};
+use common::{gpu, read_pixels, test_skin, Gpu};
 use mcv_avatar::{ArmPose, Pose};
 use mcv_render::{default_background, Background, Renderer};
 use mcv_skin::{fallback_skin, Skin, SkinModel};
@@ -131,10 +131,26 @@ fn mirror_flips_horizontally() {
     assert!(is_blue(rt), "miroir, droite: {rt:?}");
 }
 
+fn avatar_pixels(buf: &[u8], width: u32, height: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            if !near(px(buf, width, x, y), RED, 8) {
+                out.push((x, y));
+            }
+        }
+    }
+    out
+}
+
+fn red_green_renderer(gpu: &Gpu) -> Renderer {
+    new_renderer(gpu, &solid_background(RED), &solid_skin(GREEN))
+}
+
 #[test]
 fn pose_x_moves_avatar() {
     let Some(gpu) = gpu() else { return };
-    let mut r = new_renderer(gpu, &solid_background(RED), &solid_skin(GREEN));
+    let mut r = red_green_renderer(gpu);
     let pose = Pose {
         x: 0.8,
         ..Pose::NEUTRAL
@@ -142,6 +158,49 @@ fn pose_x_moves_avatar() {
     let buf = render(gpu, &mut r, &pose, false);
     let p = px(&buf, W, W / 2, H / 2);
     assert!(near(p, RED, 2), "{p:?}");
+    // L'avatar est entierement dans la moitie droite de l'image.
+    let pixels = avatar_pixels(&buf, W, H);
+    assert!(!pixels.is_empty());
+    assert!(pixels.iter().all(|&(x, _)| x >= W / 2), "avatar a gauche");
+}
+
+#[test]
+fn pose_y_moves_avatar_up() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = red_green_renderer(gpu);
+    let centroid = |buf: &[u8]| {
+        let pixels = avatar_pixels(buf, W, H);
+        assert!(!pixels.is_empty());
+        pixels.iter().map(|&(_, y)| y as f32).sum::<f32>() / pixels.len() as f32
+    };
+    let neutral = centroid(&render(gpu, &mut r, &Pose::NEUTRAL, false));
+    let up = Pose {
+        y: 0.5,
+        ..Pose::NEUTRAL
+    };
+    let moved = centroid(&render(gpu, &mut r, &up, false));
+    assert!(moved < neutral - 20.0, "{moved} vs {neutral}");
+}
+
+#[test]
+fn pose_scale_zooms() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = red_green_renderer(gpu);
+    // Rangee 20, colonne centrale : sur la tete a l'echelle 2, au-dessus a l'echelle 0.5.
+    let zoomed = Pose {
+        scale: 2.0,
+        ..Pose::NEUTRAL
+    };
+    let buf = render(gpu, &mut r, &zoomed, false);
+    let p = px(&buf, W, W / 2, 20);
+    assert!(is_green(p), "echelle 2: {p:?}");
+    let far = Pose {
+        scale: 0.5,
+        ..Pose::NEUTRAL
+    };
+    let buf = render(gpu, &mut r, &far, false);
+    let p = px(&buf, W, W / 2, 20);
+    assert!(near(p, RED, 2), "echelle 0.5: {p:?}");
 }
 
 #[test]
@@ -197,12 +256,107 @@ fn slim_skin_renders() {
     assert!(is_blue(p), "{p:?}");
 }
 
+/// Position ecran (en pixels, fractionnaire) d'un point du monde, camera neutre :
+/// visee (0, 22, 0) depuis +Z, champ vertical 30 degres, cadre y = 10..34 a z = 0.
+fn project(x: f32, y: f32, z: f32, width: u32, height: u32) -> (f32, f32) {
+    let t = 15f32.to_radians().tan();
+    let distance = 12.0 / t;
+    let half_height = (distance - z) * t;
+    let aspect = width as f32 / height as f32;
+    let ndc_x = x / (half_height * aspect);
+    let ndc_y = (y - 22.0) / half_height;
+    (
+        (ndc_x + 1.0) / 2.0 * width as f32,
+        (1.0 - ndc_y) / 2.0 * height as f32,
+    )
+}
+
+/// Point du monde au centre d'un texel de la face avant de la tete (z = 4,
+/// x de -4 a 4 pour u = 8..16, y de 32 a 24 pour v = 8..16).
+fn head_front(u: f32, v: f32) -> (f32, f32, f32) {
+    (u - 12.0, 32.0 - (v - 8.0), 4.0)
+}
+
+/// Pixel de l'image (miroir applique) pour un point du monde.
+fn sample(buf: &[u8], (w, h): (u32, u32), p: (f32, f32, f32), mirror: bool) -> [u8; 4] {
+    let (sx, sy) = project(p.0, p.1, p.2, w, h);
+    let sx = if mirror { w as f32 - sx } else { sx };
+    px(buf, w, sx.floor() as u32, sy.floor() as u32)
+}
+
+fn is_dark(p: [u8; 4]) -> bool {
+    p[0] < 80 && p[1] < 80 && p[2] < 80
+}
+
+fn is_white(p: [u8; 4]) -> bool {
+    p[0] > 200 && p[1] > 200 && p[2] > 200
+}
+
+#[test]
+fn head_front_face_is_upright_and_unmirrored() {
+    let Some(gpu) = gpu() else { return };
+    let size = (640, 360);
+    let mut r = Renderer::new(&gpu.device, &gpu.queue, size.0, size.1);
+    r.set_background(&gpu.device, &gpu.queue, &solid_background(RED));
+    r.set_skin(&gpu.device, &gpu.queue, &test_skin());
+    let buf = render(gpu, &mut r, &Pose::NEUTRAL, false);
+    let at = |u, v| sample(&buf, size, head_front(u, v), false);
+
+    // Yeux (texels 9 et 13, rangee 12) au-dessus de la bouche (rangee 14).
+    assert!(is_dark(at(9.5, 12.5)), "oeil gauche");
+    assert!(is_dark(at(13.5, 12.5)), "oeil droit");
+    assert!(is_dark(at(11.5, 14.5)), "bouche");
+    // Le visage clair entoure les reperes : un retournement vertical les deplacerait.
+    assert!(!is_dark(at(11.5, 12.5)), "entre les yeux");
+    assert!(!is_dark(at(9.5, 14.5)), "sous l'oeil");
+    assert!(!is_dark(at(11.5, 10.5)), "front");
+    let (_, eye_row) = project(0.0, 27.5, 4.0, size.0, size.1);
+    let (_, mouth_row) = project(0.0, 25.5, 4.0, size.0, size.1);
+    assert!(eye_row < mouth_row);
+
+    // Pixel blanc (texel 8,8) : en haut a gauche a l'ecran sans miroir.
+    let corner = head_front(8.5, 8.5);
+    let (cx, cy) = project(corner.0, corner.1, corner.2, size.0, size.1);
+    assert!(cx < size.0 as f32 / 2.0 && cy < size.1 as f32 / 2.0);
+    assert!(is_white(at(8.5, 8.5)), "coin blanc");
+    // L'autre coin haut (texel 15,8) est sous le bandeau jaune, pas blanc.
+    assert!(!is_white(at(15.5, 8.5)));
+
+    // Bandeau de chapeau : seconde couche (z = 4.5), colonne 44 (u = 4), rangee 8.
+    let p = sample(&buf, size, (0.5625, 31.94, 4.5), false);
+    assert!(p[0] > 200 && p[1] > 150 && p[2] < 80, "bandeau {p:?}");
+
+    // Carre blanc du buste (face avant z = 2, texels 20..22 : x = -4..-2, y = 24..22).
+    assert!(
+        is_white(sample(&buf, size, (-3.0, 23.0, 2.0), false)),
+        "carre buste"
+    );
+    assert!(!is_white(sample(&buf, size, (2.5, 23.5, 2.0), false)));
+
+    // Miroir : le coin blanc passe en haut a droite.
+    let mirrored = render(gpu, &mut r, &Pose::NEUTRAL, true);
+    assert!(
+        is_white(sample(&mirrored, size, corner, true)),
+        "coin blanc miroir"
+    );
+    assert!(!is_white(sample(&mirrored, size, corner, false)));
+    assert!(is_dark(sample(
+        &mirrored,
+        size,
+        head_front(11.5, 14.5),
+        true
+    )));
+}
+
+fn save_png(dir: &std::path::Path, name: &str, buf: &[u8], (w, h): (u32, u32)) {
+    let path = dir.join(name);
+    image::save_buffer(&path, buf, w, h, image::ColorType::Rgba8).unwrap();
+    println!("preview written to {}", path.display());
+}
+
 #[test]
 fn writes_preview_png() {
     let Some(gpu) = gpu() else { return };
-    let mut r = Renderer::new(&gpu.device, &gpu.queue, 640, 360);
-    r.set_background(&gpu.device, &gpu.queue, &default_background());
-    r.set_skin(&gpu.device, &gpu.queue, &fallback_skin());
     let pose = Pose {
         head_yaw: 0.4,
         right_arm: ArmPose {
@@ -212,6 +366,9 @@ fn writes_preview_png() {
         },
         ..Pose::NEUTRAL
     };
+    let mut r = Renderer::new(&gpu.device, &gpu.queue, 640, 360);
+    r.set_background(&gpu.device, &gpu.queue, &default_background());
+    r.set_skin(&gpu.device, &gpu.queue, &fallback_skin());
     let buf = render(gpu, &mut r, &pose, false);
 
     // Decor par defaut : sombre en haut, bleu en bas.
@@ -221,10 +378,18 @@ fn writes_preview_png() {
     // L'avatar occupe le centre.
     assert_ne!(px(&buf, 640, 320, 180), px(&buf, 640, 2, 180));
 
+    // Skin de test, deux poses, 960x540.
+    let mut r = Renderer::new(&gpu.device, &gpu.queue, 960, 540);
+    r.set_background(&gpu.device, &gpu.queue, &default_background());
+    r.set_skin(&gpu.device, &gpu.queue, &test_skin());
+    let posed = render(gpu, &mut r, &pose, false);
+    let neutral = render(gpu, &mut r, &Pose::NEUTRAL, false);
+
     if let Some(dir) = std::env::var_os("MCV_PREVIEW_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
-        let path = std::path::Path::new(&dir).join("preview.png");
-        image::save_buffer(&path, &buf, 640, 360, image::ColorType::Rgba8).unwrap();
-        println!("preview written to {}", path.display());
+        let dir = std::path::Path::new(&dir);
+        save_png(dir, "preview.png", &buf, (640, 360));
+        save_png(dir, "preview-test-skin.png", &posed, (960, 540));
+        save_png(dir, "preview-test-skin-neutral.png", &neutral, (960, 540));
     }
 }

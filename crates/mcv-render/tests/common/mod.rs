@@ -2,6 +2,7 @@
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 
+use mcv_skin::{Skin, SkinModel};
 use std::sync::OnceLock;
 
 pub struct Gpu {
@@ -112,4 +113,72 @@ pub fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
     drop(mapped);
     buffer.unmap();
     out
+}
+
+fn mix(c: [u8; 3], to: u8, t: f32) -> [u8; 3] {
+    c.map(|v| (f32::from(v) + (f32::from(to) - f32::from(v)) * t).round() as u8)
+}
+
+/// Couleur plate d'une face : 0 droite, 1 avant, 2 gauche, 3 arriere, 4 dessus, 5 dessous.
+fn face_color(base: [u8; 3], kind: usize) -> [u8; 4] {
+    let [r, g, b] = base;
+    let c = match kind {
+        0 => [r / 2 + 120, g / 2, b / 2],
+        1 => mix(base, 255, 0.55),
+        2 => [r / 2, g / 2 + 120, b / 2],
+        3 => mix(base, 0, 0.6),
+        4 => mix(base, 255, 0.85),
+        _ => mix(base, 0, 0.8),
+    };
+    [c[0], c[1], c[2], 255]
+}
+
+/// Skin de test (64x64, Classic) : chaque face de la couche de base d'une
+/// partie a sa propre couleur plate (une famille de teintes par partie), avec
+/// des reperes sur le visage (yeux, bouche, pixel blanc en haut a gauche de la
+/// face avant) et sur le buste (carre blanc 2x2). Seconde couche : bandeau
+/// jaune au front, le reste transparent.
+pub fn test_skin() -> Skin {
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    let mut fill = |x0: u32, y0: u32, w: u32, h: u32, c: [u8; 4]| {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let i = ((y * 64 + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    };
+    // (origine UV, (largeur, hauteur, profondeur), couleur de base)
+    let parts: [((u32, u32), (u32, u32, u32), [u8; 3]); 6] = [
+        ((0, 0), (8, 8, 8), [230, 170, 90]),
+        ((16, 16), (8, 12, 4), [60, 110, 220]),
+        ((40, 16), (4, 12, 4), [60, 190, 90]),
+        ((32, 48), (4, 12, 4), [170, 80, 200]),
+        ((0, 16), (4, 12, 4), [40, 170, 170]),
+        ((16, 48), (4, 12, 4), [220, 90, 150]),
+    ];
+    for ((u, v), (w, h, d), base) in parts {
+        let faces = [
+            (u, v + d, d, h),
+            (u + d, v + d, w, h),
+            (u + d + w, v + d, d, h),
+            (u + 2 * d + w, v + d, w, h),
+            (u + d, v, w, d),
+            (u + d + w, v, w, d),
+        ];
+        for (kind, (fx, fy, fw, fh)) in faces.into_iter().enumerate() {
+            fill(fx, fy, fw, fh, face_color(base, kind));
+        }
+    }
+    let dark = [30, 20, 30, 255];
+    fill(9, 12, 2, 1, dark); // oeil gauche (a l'ecran)
+    fill(13, 12, 2, 1, dark); // oeil droit
+    fill(10, 14, 4, 1, dark); // bouche
+    fill(8, 8, 1, 1, [255, 255, 255, 255]); // coin haut gauche de la face avant
+    fill(20, 20, 2, 2, [255, 255, 255, 255]); // carre blanc du buste
+    fill(41, 8, 7, 1, [255, 220, 0, 255]); // bandeau de chapeau (seconde couche)
+    Skin {
+        rgba,
+        model: SkinModel::Classic,
+    }
 }
