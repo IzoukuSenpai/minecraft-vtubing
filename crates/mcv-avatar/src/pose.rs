@@ -20,7 +20,22 @@ impl Side {
     }
 }
 
+/// Borne de la torsion, en radians.
+const TWIST_MAX: f32 = 1.6;
+
+/// Poids du haut du bras dans le score de `from_directions`.
+const UPPER_WEIGHT: f32 = 100.0;
+
 /// Pose d'un bras. `elbow` : 0 = tendu. `twist` : torsion du haut du bras autour de son axe.
+///
+/// Attention : le signe de `twist` est relatif au monde (positif : l'avant-bras part vers +X,
+/// pour les deux bras), contrairement a `roll` qui est miroir selon le cote. Pour mettre une
+/// pose en miroir, il faut donc inverser `twist`.
+///
+/// Zone morte de `from_directions` : un haut du bras leve presque a la verticale avec une
+/// inclinaison vers l'exterieur d'environ 0.20 a 0.34 rad n'est pas atteignable avec les
+/// bornes de `roll` (erreur maximale d'environ 0.07 rad) ; la pose bornee la plus proche
+/// est renvoyee.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArmPose {
     pub pitch: f32,
@@ -41,7 +56,7 @@ impl ArmPose {
         ArmPose {
             pitch: limit(self.pitch, -3.2, 1.0, 0.0),
             roll: limit(self.roll, -0.2, 2.8, 0.0),
-            twist: limit(self.twist, -1.6, 1.6, 0.0),
+            twist: limit(self.twist, -TWIST_MAX, TWIST_MAX, 0.0),
             elbow: limit(self.elbow, 0.0, 2.4, 0.0),
         }
     }
@@ -77,22 +92,33 @@ impl ArmPose {
             let rot = Mat3::from_rotation_z(s * upper_pose.roll)
                 * Mat3::from_rotation_x(upper_pose.pitch);
             let local = rot.inverse() * l;
-            let elbow = (-local.y).clamp(-1.0, 1.0).acos();
             let twist = if local.x.hypot(local.z) < 1e-4 {
                 0.0
             } else {
                 local.x.atan2(local.z)
             };
-            let pose = ArmPose {
-                twist,
-                elbow,
-                ..upper_pose
-            }
-            .clamped();
-            let (got_u, got_l) = arm_directions(side, pose);
-            let score = got_u.dot(u) + got_l.dot(l);
-            if best.is_none_or(|(b, _)| score > b) {
-                best = Some((score, pose));
+            // Torsions candidates : la torsion exacte bornee et, si elle sort des bornes,
+            // les deux bornes (le meilleur cote est choisi par le score, sans saut arbitraire).
+            let twists = [twist.clamp(-TWIST_MAX, TWIST_MAX), TWIST_MAX, -TWIST_MAX];
+            let n = if twist.abs() > TWIST_MAX { 3 } else { 1 };
+            for &tw in &twists[..n] {
+                // Coude recalcule pour la torsion retenue : angle dans le plan (y, z)
+                // apres avoir defait la torsion.
+                let flat = Mat3::from_rotation_y(-tw) * local;
+                let elbow = flat.z.atan2(-flat.y);
+                let pose = ArmPose {
+                    twist: tw,
+                    elbow,
+                    ..upper_pose
+                }
+                .clamped();
+                let (got_u, got_l) = arm_directions(side, pose);
+                // Le haut du bras prime (quasi lexicographique) : la torsion et le coude ne
+                // doivent pas faire deriver le haut du bras.
+                let score = UPPER_WEIGHT * got_u.dot(u) + got_l.dot(l);
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, pose));
+                }
             }
         }
         best.map_or(ArmPose::NEUTRAL, |(_, pose)| pose)

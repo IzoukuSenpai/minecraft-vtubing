@@ -291,22 +291,27 @@ mod tests {
 
     #[test]
     fn neutral_twist_changes_nothing() {
-        let pose = pose_of(
-            Side::Right,
-            ArmPose {
-                pitch: -0.7,
-                roll: 0.5,
-                twist: 0.0,
-                elbow: 0.9,
-            },
-        );
-        let upper = part_transforms(&pose)[Part::RightArmUpper as usize];
-        let shoulder = Vec3::new(-5.0, 22.0, 0.0);
-        let expected = about(
-            shoulder,
-            Mat4::from_rotation_z(-0.5) * Mat4::from_rotation_x(-0.7),
-        );
-        assert!(upper.abs_diff_eq(expected, EPS));
+        for (side, part) in [
+            (Side::Right, Part::RightArmUpper),
+            (Side::Left, Part::LeftArmUpper),
+        ] {
+            let pose = pose_of(
+                side,
+                ArmPose {
+                    pitch: -0.7,
+                    roll: 0.5,
+                    twist: 0.0,
+                    elbow: 0.9,
+                },
+            );
+            let upper = part_transforms(&pose)[part as usize];
+            let shoulder = Vec3::new(side.sign() * 5.0, 22.0, 0.0);
+            let expected = about(
+                shoulder,
+                Mat4::from_rotation_z(side.sign() * 0.5) * Mat4::from_rotation_x(-0.7),
+            );
+            assert!(upper.abs_diff_eq(expected, EPS), "{side:?}");
+        }
     }
 
     #[test]
@@ -371,8 +376,11 @@ mod tests {
             (v(-1.0, 0.0, 0.0), v(-1.0, 0.0, 0.0)),
             // Tendu vers l'avant.
             (v(0.0, 0.0, 1.0), v(0.0, 0.0, 1.0)),
-            // Leve au-dessus de la tete (legerement vers l'avant : la borne de pitch
-            // -3.2 ne permet pas la verticale exacte a 0.05 rad pres).
+            // Leve au-dessus de la tete : verticale exacte (pitch = -pi), legere
+            // inclinaison vers l'interieur / l'exterieur, et leve vers l'avant.
+            (v(0.0, 1.0, 0.0), v(0.0, 1.0, 0.0)),
+            (v(0.2, 1.0, 0.0), v(0.2, 1.0, 0.0)),
+            (v(-0.1, 1.0, 0.0), v(-0.1, 1.0, 0.0)),
             (v(-0.4, 1.0, 0.4), v(-0.4, 1.0, 0.4)),
             // Signe de la main : haut du bras horizontal, avant-bras vertical.
             (v(-1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
@@ -446,14 +454,47 @@ mod tests {
 
     #[test]
     fn from_directions_respects_clamp() {
-        // Haut du bras vers l'interieur (a travers le buste), avant-bras vers l'arriere.
+        // Bras tendu droit vers l'arriere : le pitch est borne a 1.0, la pose bornee la
+        // plus proche est renvoyee (et non le repos).
         for side in [Side::Right, Side::Left] {
-            let inward = Vec3::new(-side.sign(), 0.0, 0.0);
-            let p = ArmPose::from_directions(side, inward, Vec3::new(0.0, 1.0, -1.0));
+            let back = Vec3::new(0.0, 0.0, -1.0);
+            let p = ArmPose::from_directions(side, back, back);
             assert!((-3.2..=1.0).contains(&p.pitch), "{p:?}");
             assert!((-0.2..=2.8).contains(&p.roll), "{p:?}");
             assert!((-1.6..=1.6).contains(&p.twist), "{p:?}");
             assert!((0.0..=2.4).contains(&p.elbow), "{p:?}");
+            assert!((p.pitch - 1.0).abs() < 1e-3, "{p:?}");
+            let (gu, _) = arm_directions(side, p);
+            let rest = Vec3::new(0.0, -1.0, 0.0);
+            assert!(gu.angle_between(back) < rest.angle_between(back) - 0.5);
+        }
+    }
+
+    #[test]
+    fn from_directions_overhead_outward_lean_dead_zone_is_small() {
+        // Documente la zone morte (inclinaison exterieure 0.2 a 0.34 rad).
+        for theta in [0.2_f32, 0.25, 0.27, 0.3, 0.34] {
+            let dir = Vec3::new(-theta.sin(), theta.cos(), 0.0);
+            let pose = ArmPose::from_directions(Side::Right, dir, dir);
+            let (gu, _) = measured(pose, Side::Right);
+            assert!(gu.angle_between(dir) < 0.1, "theta {theta}: {pose:?}");
+        }
+    }
+
+    #[test]
+    fn from_directions_twist_sign_is_stable_when_forearm_points_back() {
+        // Haut du bras vers le bas, avant-bras vers l'arriere avec une petite composante
+        // laterale : la torsion doit suivre le signe de cette composante, sans saut.
+        for side in [Side::Right, Side::Left] {
+            for x in [0.05_f32, 0.051, 0.049, -0.05, -0.051, -0.049] {
+                let down = Vec3::new(0.0, -1.0, 0.0);
+                let pose = ArmPose::from_directions(side, down, Vec3::new(x, 0.0, -1.0));
+                assert!(
+                    pose.twist.signum() == x.signum() && pose.twist.abs() > 1.5,
+                    "{side:?} x {x}: {pose:?}"
+                );
+                assert!(pose.elbow.is_finite());
+            }
         }
     }
 
