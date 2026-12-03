@@ -1,7 +1,23 @@
 //! Reglages persistants de l'application.
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
+use crate::skin_loader::read_file_limited;
+use directories::BaseDirs;
+use mcv_skin::validate_username;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Taille maximale d'un fichier de reglages lu (au-dela, il est ignore).
+const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+const DEFAULT_USERNAME: &str = "Izouku";
+const DEFAULT_RESOLUTION: (u32, u32) = (1280, 720);
+const DEFAULT_FPS: u32 = 30;
+const ALLOWED_RESOLUTIONS: [(u32, u32); 3] = [(640, 360), (1280, 720), (1920, 1080)];
+const ALLOWED_FPS: [u32; 3] = [15, 30, 60];
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -26,35 +42,81 @@ pub enum Language {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            skin_username: "Izouku".to_string(),
+            skin_username: DEFAULT_USERNAME.to_string(),
             skin_file: None,
             background: None,
             mirror: true,
-            output_width: 1280,
-            output_height: 720,
-            fps: 30,
+            output_width: DEFAULT_RESOLUTION.0,
+            output_height: DEFAULT_RESOLUTION.1,
+            fps: DEFAULT_FPS,
             language: Language::Fr,
         }
     }
 }
 
 impl Settings {
+    /// `%APPDATA%\MinecraftVTubing\settings.toml`.
     pub fn default_path() -> Option<PathBuf> {
-        None
+        let base = BaseDirs::new()?;
+        Some(
+            base.config_dir()
+                .join("MinecraftVTubing")
+                .join("settings.toml"),
+        )
     }
 
-    pub fn load(_path: &Path) -> Settings {
-        Settings {
-            fps: 0,
-            ..Settings::default()
+    /// Charge les reglages. Ne renvoie jamais d'erreur : fichier absent, vide,
+    /// illisible, trop gros ou corrompu donne les valeurs par defaut, et les
+    /// valeurs hors limites sont corrigees.
+    pub fn load(path: &Path) -> Settings {
+        let Ok(bytes) = read_file_limited(path, MAX_SETTINGS_BYTES) else {
+            return Settings::default();
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Settings::default();
+        };
+        toml::from_str::<Settings>(&text)
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    /// Ecriture atomique (fichier temporaire puis renommage). Cree le dossier si besoin.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
         }
+        let mut tmp = path.as_os_str().to_owned();
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        tmp.push(format!(".{}.{n}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        // create_new : n'ouvre jamais un fichier ou lien deja present a ce chemin.
+        let result = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
-    pub fn save(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    pub fn sanitized(self) -> Settings {
+    /// Ramene les valeurs hors limites a des valeurs sures.
+    pub fn sanitized(mut self) -> Settings {
+        if !ALLOWED_RESOLUTIONS.contains(&(self.output_width, self.output_height)) {
+            (self.output_width, self.output_height) = DEFAULT_RESOLUTION;
+        }
+        if !ALLOWED_FPS.contains(&self.fps) {
+            self.fps = DEFAULT_FPS;
+        }
+        let name = self.skin_username.trim();
+        self.skin_username = if validate_username(name).is_ok() {
+            name.to_string()
+        } else {
+            DEFAULT_USERNAME.to_string()
+        };
         self
     }
 }

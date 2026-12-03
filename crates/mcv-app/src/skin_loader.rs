@@ -2,12 +2,14 @@
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 use crate::settings::Settings;
-#[allow(unused_imports)]
 use mcv_skin::{
-    decode_skin_png, fallback_skin, HttpGet, Skin, SkinCache, SkinError, MAX_SKIN_BYTES,
+    decode_skin_png, fallback_skin, fetch_by_username, validate_username, HttpGet, Skin, SkinCache,
+    SkinError, UreqClient, MAX_SKIN_BYTES,
 };
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkinSource {
@@ -21,32 +23,161 @@ pub enum SkinSource {
 pub struct ResolvedSkin {
     pub skin: Skin,
     pub source: SkinSource,
+    /// Message court et lisible, sans chemin ni detail technique.
     pub warning: Option<String>,
 }
 
-pub(crate) fn read_file_limited(_path: &Path, _max_bytes: usize) -> Result<Vec<u8>, SkinError> {
-    Err(SkinError::NotPng)
+/// Lit un fichier choisi par l'utilisateur en bornant sa taille avant de le
+/// lire : seuls les fichiers ordinaires de `max_bytes` octets au plus sont acceptes.
+pub(crate) fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SkinError> {
+    let io_err = |e: std::io::Error| SkinError::Io(e.to_string());
+    let meta = std::fs::metadata(path).map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(SkinError::Io("not a regular file".to_string()));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(SkinError::TooLarge);
+    }
+    // Le fichier a pu grossir depuis le test ci-dessus : la lecture est bornee aussi.
+    let mut buf = Vec::new();
+    File::open(path)
+        .map_err(io_err)?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(io_err)?;
+    if buf.len() > max_bytes {
+        return Err(SkinError::TooLarge);
+    }
+    Ok(buf)
 }
 
-pub(crate) fn refresh_from_network(
-    _http: &dyn HttpGet,
-    _cache: &SkinCache,
-    _name: &str,
-    _current: &Skin,
-) -> Option<Skin> {
-    None
+fn load_skin_file(path: &Path) -> Result<Skin, &'static str> {
+    let bytes = read_file_limited(path, MAX_SKIN_BYTES).map_err(|e| match e {
+        SkinError::TooLarge => "Fichier de skin trop volumineux",
+        _ => "Fichier de skin illisible",
+    })?;
+    decode_skin_png(&bytes, None).map_err(|_| "Fichier de skin invalide")
 }
 
-pub fn resolve_skin(_settings: &Settings, _http: &dyn HttpGet, _cache: &SkinCache) -> ResolvedSkin {
-    ResolvedSkin {
-        skin: fallback_skin(),
-        source: SkinSource::Fallback,
-        warning: None,
+fn network_warning(error: &SkinError) -> &'static str {
+    match error {
+        SkinError::InvalidUsername => "Pseudo invalide",
+        SkinError::NotFound => "Joueur introuvable",
+        SkinError::Network(_) => "Skin introuvable hors ligne",
+        _ => "Réponse inattendue de Mojang",
     }
 }
 
-pub fn spawn_resolve(_settings: Settings, _ctx: egui::Context) -> Receiver<ResolvedSkin> {
-    std::sync::mpsc::channel().1
+fn join_warnings(first: Option<String>, second: &str) -> String {
+    match first {
+        Some(first) => format!("{first} - {second}"),
+        None => second.to_string(),
+    }
+}
+
+/// Fichier local, puis cache, puis reseau (mis en cache), puis skin par defaut.
+/// Ne panique pas et ne renvoie pas d'erreur : un probleme devient un `warning`.
+pub fn resolve_skin(settings: &Settings, http: &dyn HttpGet, cache: &SkinCache) -> ResolvedSkin {
+    let mut warning = None;
+    if let Some(path) = &settings.skin_file {
+        match load_skin_file(path) {
+            Ok(skin) => {
+                return ResolvedSkin {
+                    skin,
+                    source: SkinSource::File,
+                    warning: None,
+                }
+            }
+            Err(message) => warning = Some(message.to_string()),
+        }
+    }
+
+    let name = settings.skin_username.as_str();
+    let fail = |warning: Option<String>, message: &str| ResolvedSkin {
+        skin: fallback_skin(),
+        source: SkinSource::Fallback,
+        warning: Some(join_warnings(warning, message)),
+    };
+    if validate_username(name).is_err() {
+        return fail(warning, "Pseudo invalide");
+    }
+
+    if let Some(skin) = cache.load(name) {
+        return ResolvedSkin {
+            skin,
+            source: SkinSource::Cache,
+            warning,
+        };
+    }
+
+    match fetch_by_username(http, name) {
+        Ok((skin, png)) => {
+            // Un echec d'ecriture du cache n'empeche pas d'afficher le skin.
+            let _ = cache.store(name, &png, skin.model);
+            ResolvedSkin {
+                skin,
+                source: SkinSource::Network,
+                warning,
+            }
+        }
+        Err(error) => fail(warning, network_warning(&error)),
+    }
+}
+
+/// Interroge le reseau pour un joueur deja affiche depuis le cache. Renvoie le
+/// nouveau skin (et le met en cache) s'il differe de `current`, sinon `None`.
+pub(crate) fn refresh_from_network(
+    http: &dyn HttpGet,
+    cache: &SkinCache,
+    name: &str,
+    current: &Skin,
+) -> Option<Skin> {
+    let (skin, png) = fetch_by_username(http, name).ok()?;
+    if skin == *current {
+        return None;
+    }
+    let _ = cache.store(name, &png, skin.model);
+    Some(skin)
+}
+
+/// Resout le skin dans un thread. Le premier message est le resultat de
+/// `resolve_skin`. Si celui-ci vient du cache, un second message suit quand le
+/// reseau fournit un skin different. Le thread s'arrete si le recepteur est ferme.
+pub fn spawn_resolve(settings: Settings, ctx: egui::Context) -> Receiver<ResolvedSkin> {
+    let (tx, rx) = mpsc::channel();
+    // Si le thread ne peut pas demarrer, le recepteur est deconnecte : l'appelant
+    // garde le skin affiche.
+    let _ = std::thread::Builder::new()
+        .name("skin-resolve".to_string())
+        .spawn(move || {
+            let http = UreqClient::default();
+            let cache =
+                SkinCache::new(SkinCache::default_dir().unwrap_or_else(|| {
+                    std::env::temp_dir().join("MinecraftVTubing").join("skins")
+                }));
+            let first = resolve_skin(&settings, &http, &cache);
+            let cached = (first.source == SkinSource::Cache)
+                .then(|| (first.skin.clone(), first.warning.clone()));
+            if tx.send(first).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+            let Some((current, warning)) = cached else {
+                return;
+            };
+            let name = settings.skin_username.as_str();
+            if let Some(skin) = refresh_from_network(&http, &cache, name, &current) {
+                let update = ResolvedSkin {
+                    skin,
+                    source: SkinSource::Network,
+                    warning,
+                };
+                if tx.send(update).is_ok() {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    rx
 }
 
 #[cfg(test)]
