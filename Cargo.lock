@@ -1402,6 +1402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcv-vcam"
+version = "0.1.0"
+dependencies = [
+ "mcv-ipc",
+ "mcv-nv12",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "mcv-vcam-client"
 version = "0.1.0"
 dependencies = [
