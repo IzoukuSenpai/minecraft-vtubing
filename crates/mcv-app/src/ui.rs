@@ -517,8 +517,8 @@ impl AppState {
             self.save.mark_dirty();
         }
 
+        ui.label(t(lang, Key::CameraLabel));
         ui.horizontal(|ui| {
-            ui.label(t(lang, Key::CameraLabel));
             let current = self.settings.camera_index;
             let selected = self
                 .cameras
@@ -536,7 +536,8 @@ impl AppState {
                 );
             egui::ComboBox::from_id_salt("camera")
                 .selected_text(selected)
-                .width(110.0)
+                .width(150.0)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for camera in &self.cameras {
                         let is_current = camera.index == current;
@@ -612,6 +613,8 @@ impl AppState {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         let lang = self.language();
+        // Rien ne doit elargir le panneau : les textes longs passent a la ligne.
+        ui.set_max_width(ui.available_width());
 
         ui.heading(t(lang, Key::SkinHeader));
         ui.label(t(lang, Key::UsernameLabel));
