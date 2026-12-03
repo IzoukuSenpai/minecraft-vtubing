@@ -69,6 +69,25 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p mcv-app
 
+      # Third-party license notices, shipped next to the app by the installer.
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --version 0.9.3
+
+      - name: Generate third-party license notices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo about generate --locked --manifest-path crates/mcv-app/Cargo.toml --config about.toml --fail --output-file THIRD-PARTY-LICENSES.html about.hbs
+          if ($LASTEXITCODE -ne 0) { throw "cargo about failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path THIRD-PARTY-LICENSES.html)) { throw 'THIRD-PARTY-LICENSES.html was not generated' }
+          $html = Get-Content THIRD-PARTY-LICENSES.html -Raw
+          if ($html.Length -lt 10000) { throw 'THIRD-PARTY-LICENSES.html is unexpectedly small' }
+          # The egui default fonts must be covered (OFL-1.1 and Ubuntu-font-1.0).
+          foreach ($id in 'OFL-1.1', 'Ubuntu-font-1.0') {
+            if ($html -notmatch [regex]::Escape("id=`"$id`"")) { throw "License $id missing from THIRD-PARTY-LICENSES.html" }
+          }
+          Get-Content THIRD-PARTY-LICENSES.html | Select-String -Pattern '<li><a href="#' | ForEach-Object { $_.Line }
+
       - name: Ensure Inno Setup
         shell: pwsh
         run: |

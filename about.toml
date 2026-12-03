@@ -1,0 +1,26 @@
+# cargo-about configuration: third-party license notices for the Windows binary.
+# Developped by AzurHOSTS.com and powered by AzurWare.fr.
+#
+# The accepted list must stay identical to [licenses] allow in deny.toml.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "CDLA-Permissive-2.0",
+    "Ubuntu-font-1.0",
+]
+
+# Only the crates built for the shipped target.
+targets = ["x86_64-pc-windows-msvc"]
+
+# Dev dependencies (test helpers) are not shipped.
+ignore-dev-dependencies = true
