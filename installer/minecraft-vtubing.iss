@@ -135,7 +135,10 @@ begin
       ewWaitUntilTerminated, ResultCode) then
       ResultCode := -1;
     if ResultCode <> 0 then
-      SuppressibleMsgBox(FmtMessage(CustomMessage('CameraRegistrationFailed'),
-        [IntToStr(ResultCode)]), mbError, MB_OK, IDOK);
+      { Keep the opening bracket off the start of a line: Inno Setup reads a
+        line that begins with a bracket as a section tag. }
+      SuppressibleMsgBox(
+        FmtMessage(CustomMessage('CameraRegistrationFailed'), [IntToStr(ResultCode)]),
+        mbError, MB_OK, IDOK);
   end;
 end;
