@@ -1,0 +1,28 @@
+[package]
+name = "mcv-vcam-client"
+description = "Cycle de vie de la camera virtuelle Media Foundation cote app : thread dedie, API sure (AzurHOSTS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# `unsafe` est confine au module `backend` (FFI COM). Le lint de workspace
+# `forbid` ne peut pas etre leve par crate : ce crate declare sa propre table
+# (`deny`, avec `#[allow(unsafe_code)]` limite au module de frontiere).
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+mcv-ipc = { version = "0.1.0", path = "../mcv-ipc" }
+thiserror = "2.0.21"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
