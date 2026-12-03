@@ -10,8 +10,15 @@ pub trait HttpGet {
 }
 
 /// Client reel : HTTPS uniquement, hotes Mojang en liste blanche, sans redirection.
-#[derive(Default)]
-pub struct UreqClient;
+pub struct UreqClient {
+    _private: (),
+}
+
+impl Default for UreqClient {
+    fn default() -> Self {
+        UreqClient { _private: () }
+    }
+}
 
 impl HttpGet for UreqClient {
     fn get(&self, _url: &str) -> Result<Option<Vec<u8>>, SkinError> {
