@@ -2,8 +2,11 @@
 //! Mathematiques pures : aucune image n'entre ici, seulement des points.
 #![forbid(unsafe_code)]
 
+mod estimator;
 mod filter;
 mod keypoints;
+mod model;
+mod runtime;
 mod solver;
 
 pub use filter::{OneEuro, PoseFilter};
@@ -12,4 +15,7 @@ pub use keypoints::{
     LEFT_WRIST, MIN_SCORE, NOSE, RIGHT_EAR, RIGHT_ELBOW, RIGHT_EYE, RIGHT_HIP, RIGHT_SHOULDER,
     RIGHT_WRIST,
 };
-pub use solver::{solve, Calibration, Calibrator};
+pub use solver::{solve, Calibration, Calibrator, Solver};
+pub use estimator::PoseEstimator;
+pub use model::{RgbFrame, MAX_FRAME_DIM};
+pub use runtime::{TrackingError, ORT_DLL_NAME, ORT_DLL_SHA256};

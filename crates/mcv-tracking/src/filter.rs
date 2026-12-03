@@ -12,9 +12,14 @@ const FADE: f32 = 0.5;
 const BETA: f32 = 0.02;
 const D_CUTOFF: f32 = 1.0;
 
+/// Bornes de `dt` : evite les depassements (derivee infinie) et un saut au neutre sur un
+/// `dt` enorme.
+const MIN_DT: f32 = 1e-4;
+const MAX_DT: f32 = 0.25;
+
 fn sane_dt(dt: f32) -> f32 {
     if dt.is_finite() && dt > 0.0 {
-        dt
+        dt.clamp(MIN_DT, MAX_DT)
     } else {
         DEFAULT_DT
     }
@@ -58,6 +63,11 @@ impl OneEuro {
         let dx_hat = dx_prev + alpha(self.d_cutoff, dt) * (dx - dx_prev);
         let cutoff = self.min_cutoff + self.beta * dx_hat.abs();
         let x_hat = x_prev + alpha(cutoff, dt) * (value - x_prev);
+        if !(x_hat.is_finite() && dx_hat.is_finite()) {
+            // Etat empoisonne (valeur enorme) : on repart de la valeur.
+            self.state = Some((value, 0.0));
+            return value;
+        }
         self.state = Some((x_hat, dx_hat));
         x_hat
     }
@@ -179,6 +189,8 @@ impl PoseFilter {
         }
     }
 
+    /// La `confidence` de sortie reste celle de la derniere detection pendant la tenue
+    /// (0,5 s), puis decroit avec le fondu : ne pas s'en servir comme indicateur de suivi.
     /// `None` : pas de detection sur cette image. Une detection de `confidence` inferieure a
     /// `MIN_SCORE` compte comme `None`. Apres 0,5 s sans detection, retour a `Pose::NEUTRAL`
     /// en 0,5 s ; la reprise part de la valeur atteinte (pas de saut).
@@ -270,6 +282,7 @@ mod tests {
         for _ in 0..30 {
             f.update(Some(detected(0.0)), DT);
         }
+        // Valeurs a 30 Hz, smoothing 0.3 : 4e image 0.798 (juste sous 0.8), 5e image 0.864.
         // Echelon de 0 a 1 : temps ecoule depuis l'image qui porte l'echelon.
         let mut frames = 0;
         let mut x = 0.0;
@@ -380,5 +393,45 @@ mod tests {
         f.set_smoothing(0.0);
         let p = f.update(Some(detected(0.4)), DT);
         assert!((p.x - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_dt_behaves_like_default() {
+        let run = |dt: f32| {
+            let mut f = PoseFilter::new(0.5);
+            let mut out = vec![];
+            for i in 0..40 {
+                let raw = (i < 30).then(|| detected(if i % 7 < 3 { 0.2 } else { 0.6 }));
+                out.push(f.update(raw, dt));
+            }
+            out
+        };
+        let reference = run(DT);
+        for dt in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(run(dt), reference, "dt {dt}");
+        }
+    }
+
+    #[test]
+    fn huge_dt_is_bounded_and_does_not_snap_to_neutral() {
+        let mut f = PoseFilter::new(0.0);
+        for _ in 0..30 {
+            f.update(Some(detected(0.8)), DT);
+        }
+        // Un dt enorme en absence compte pour 0,25 s au plus : toujours en tenue.
+        let out = f.update(None, 1e30);
+        assert!((out.x - 0.8).abs() < 1e-3, "{out:?}");
+        // Subnormal ou valeur enorme : l'etat reste sain.
+        let mut e = OneEuro::new(1.0, 0.02, 1.0);
+        e.filter(0.0, DT);
+        for (v, dt) in [
+            (1e30, 1e-39),
+            (f32::MAX, 1e-30),
+            (-f32::MAX, 1e-4),
+            (0.5, DT),
+        ] {
+            assert!(e.filter(v, dt).is_finite());
+        }
+        assert!(e.filter(0.5, DT).is_finite());
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::keypoints::*;
 use glam::{Mat3, Vec3};
-use mcv_avatar::{ArmPose, Pose, Side};
+use mcv_avatar::{part_transforms, ArmPose, Part, Pose, Side};
 
 /// Gain de l'axe de tangage de la tete (axe grossier, assume).
 const HEAD_PITCH_GAIN: f32 = 1.2;
@@ -13,6 +13,19 @@ const DEFAULT_UPPER_ARM: f32 = 0.8;
 const DEFAULT_FOREARM: f32 = 0.7;
 /// Decroissance par observation du maximum glissant des longueurs (~4 min de demi-vie a 30 Hz).
 const LENGTH_DECAY: f32 = 0.9999;
+/// Longueur de segment maximale acceptee a l'apprentissage, en largeurs d'epaules.
+const MAX_LENGTH_RATIO: f32 = 2.0;
+/// Plafond de confiance quand le corps ne peut pas etre resolu : sous `MIN_SCORE`, le filtre
+/// traite alors la pose comme une absence de detection (tenue puis fondu).
+const UNSOLVED_CONFIDENCE: f32 = MIN_SCORE * 0.9;
+/// Rapport (demi-distance des yeux / demi-distance des oreilles) typique : le repli sur les
+/// yeux est mis a l'echelle pour ne pas creer de discontinuite avec le calcul par les oreilles.
+const EYE_TO_EAR_RATIO: f32 = 0.42;
+/// Hysteresis des bras : un changement de pose superieur a ce seuil (rad, sur un angle) est
+/// refuse tant que la pose precedente n'est pas pire que la nouvelle de plus de la tolerance
+/// ci-dessous (somme des ecarts angulaires, en rad).
+const FLIP_JUMP: f32 = 0.5;
+const FLIP_TOLERANCE: f32 = 0.4;
 /// Largeur d'epaules minimale exploitable (hauteur d'image = 1).
 const MIN_WIDTH: f32 = 1e-3;
 
@@ -72,6 +85,12 @@ impl Calibrator {
             return;
         }
         if self.pending {
+            // Les longueurs apprises suivent le changement d'echelle de reference.
+            if self.seen {
+                let ratio = width / self.shoulder_width;
+                self.upper_arm = self.upper_arm.map(|v| v * ratio);
+                self.forearm = self.forearm.map(|v| v * ratio);
+            }
             self.center = ((rs.x + ls.x) / 2.0, (rs.y + ls.y) / 2.0);
             self.shoulder_width = width;
             if let Some(r) = head_ratio(&kp) {
@@ -82,6 +101,8 @@ impl Calibrator {
         }
         // Ramene les longueurs a l'echelle de la calibration (distance a la camera).
         let norm = self.shoulder_width / width;
+        // Plafond : un echantillon aberrant ne doit pas gonfler les longueurs apprises.
+        let cap = MAX_LENGTH_RATIO * self.shoulder_width;
         let mut upper = self.upper_arm.map(|v| v * LENGTH_DECAY);
         let mut fore = self.forearm.map(|v| v * LENGTH_DECAY);
         for (sh, el, wr) in [
@@ -90,10 +111,15 @@ impl Calibrator {
         ] {
             let Some(e) = kp.reliable(el) else { continue };
             let u = dist(kp.points[sh], e, kp.aspect) * norm;
+            if u > cap {
+                continue;
+            }
             upper = Some(upper.map_or(u, |v| v.max(u)));
             if let Some(w) = kp.reliable(wr) {
                 let f = dist(e, w, kp.aspect) * norm;
-                fore = Some(fore.map_or(f, |v| v.max(f)));
+                if f <= cap {
+                    fore = Some(fore.map_or(f, |v| v.max(f)));
+                }
             }
         }
         self.upper_arm = upper;
@@ -152,14 +178,14 @@ fn head_angles(kp: &Keypoints, cal: &Calibration) -> (f32, f32, f32) {
     let ears = kp.reliable(LEFT_EAR).zip(kp.reliable(RIGHT_EAR));
 
     // Yaw : nez par rapport au milieu des oreilles, repli sur les yeux.
-    let yaw = [ears, eyes]
+    let yaw = [(ears, 1.0), (eyes, EYE_TO_EAR_RATIO)]
         .into_iter()
-        .flatten()
-        .find_map(|(l, r)| {
+        .find_map(|(pair, k)| {
+            let (l, r) = pair?;
             let half = dist(l, r, kp.aspect) / 2.0;
             (half > 1e-4).then(|| {
                 let off = (nose.x - (l.x + r.x) / 2.0) * kp.aspect;
-                (off / half).clamp(-1.0, 1.0).asin()
+                (k * off / half).clamp(-1.0, 1.0).asin()
             })
         })
         .unwrap_or(0.0);
@@ -183,12 +209,14 @@ fn solve_arm(
     side: Side,
     torso_roll: f32,
     scale: f32,
+    prev: &mut Option<ArmPose>,
 ) -> ArmPose {
     let (sh, el, wr) = match side {
         Side::Right => (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST),
         Side::Left => (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST),
     };
     let (Some(s), Some(e)) = (kp.reliable(sh), kp.reliable(el)) else {
+        *prev = None;
         return ArmPose::NEUTRAL;
     };
     let len = |l: f32| (l * scale).max(MIN_WIDTH);
@@ -203,7 +231,59 @@ fn solve_arm(
         None => upper,
     };
     let unroll = Mat3::from_rotation_z(-torso_roll);
-    ArmPose::from_directions(side, unroll * upper, unroll * lower)
+    let (upper, lower) = (unroll * upper, unroll * lower);
+    let pose = ArmPose::from_directions(side, upper, lower);
+    // Hysteresis : sur du bruit, les deux solutions (branche de tangage, torsion indeterminee)
+    // atteignent presque les memes directions ; on garde l'ancienne tant qu'elle convient.
+    let kept = match *prev {
+        Some(old) if angle_jump(old, pose) > FLIP_JUMP => {
+            let (tu, tl) = (upper.normalize_or_zero(), lower.normalize_or_zero());
+            let error = |p: ArmPose| {
+                let (du, dl) = arm_dirs(side, p);
+                du.angle_between(tu) + dl.angle_between(tl)
+            };
+            (error(old) <= error(pose) + FLIP_TOLERANCE).then_some(old)
+        }
+        _ => None,
+    };
+    let out = kept.unwrap_or(pose);
+    *prev = Some(out);
+    out
+}
+
+fn angle_jump(a: ArmPose, b: ArmPose) -> f32 {
+    [
+        a.pitch - b.pitch,
+        a.roll - b.roll,
+        a.twist - b.twist,
+        a.elbow - b.elbow,
+    ]
+    .into_iter()
+    .fold(0.0, |m, d| m.max(d.abs()))
+}
+
+/// Directions (haut du bras, avant-bras) obtenues par le rig pour `arm`, buste neutre.
+fn arm_dirs(side: Side, arm: ArmPose) -> (Vec3, Vec3) {
+    let pose = match side {
+        Side::Right => Pose {
+            right_arm: arm,
+            ..Pose::NEUTRAL
+        },
+        Side::Left => Pose {
+            left_arm: arm,
+            ..Pose::NEUTRAL
+        },
+    };
+    let (u, l) = match side {
+        Side::Right => (Part::RightArmUpper, Part::RightArmLower),
+        Side::Left => (Part::LeftArmUpper, Part::LeftArmLower),
+    };
+    let t = part_transforms(&pose);
+    let rest = Vec3::new(0.0, -1.0, 0.0);
+    (
+        t[u as usize].transform_vector3(rest),
+        t[l as usize].transform_vector3(rest),
+    )
 }
 
 /// Ajoute la profondeur d'un segment de longueur `len` dont on voit la projection `v`
@@ -221,23 +301,53 @@ fn finite_or(v: f32, default: f32) -> f32 {
     }
 }
 
+/// Solveur avec memoire : ajoute aux bras une hysteresis qui empeche la pose de basculer
+/// d'une solution a l'autre sur du bruit (cas antipodal avant-bras / haut du bras, changement
+/// de branche du tangage). A utiliser pour un flux d'images ; `solve` est la version sans etat.
+#[derive(Debug, Clone, Default)]
+pub struct Solver {
+    arms: [Option<ArmPose>; 2],
+}
+
+impl Solver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Meme contrat que `solve`. Quand le corps ne peut pas etre resolu, la memoire est videe.
+    pub fn solve(&mut self, kp: &Keypoints, cal: &Calibration) -> Pose {
+        solve_with(kp, cal, &mut self.arms)
+    }
+}
+
 /// Calcule la pose a partir des points. Les entrees sont non fiables : le resultat est toujours
-/// fini et borne.
+/// fini et borne. Sans memoire : voir `Solver` pour le flux d'images.
+/// Quand le corps ne peut pas etre resolu (epaule manquante), la pose est `Pose::NEUTRAL` avec
+/// une `confidence` plafonnee sous `MIN_SCORE` : `PoseFilter` la traite comme une absence.
 pub fn solve(kp: &Keypoints, cal: &Calibration) -> Pose {
+    solve_with(kp, cal, &mut [None, None])
+}
+
+fn solve_with(kp: &Keypoints, cal: &Calibration, arms: &mut [Option<ArmPose>; 2]) -> Pose {
     let kp = kp.sanitized();
     let confidence =
         (kp.points[NOSE].score + kp.points[LEFT_SHOULDER].score + kp.points[RIGHT_SHOULDER].score)
             / 3.0;
+    let unsolved = || Pose {
+        confidence: confidence.min(UNSOLVED_CONFIDENCE),
+        ..Pose::NEUTRAL
+    };
     let (Some(rs), Some(ls)) = (kp.reliable(RIGHT_SHOULDER), kp.reliable(LEFT_SHOULDER)) else {
-        return Pose {
-            confidence,
-            ..Pose::NEUTRAL
-        }
-        .clamped();
+        *arms = [None, None];
+        return unsolved().clamped();
     };
 
     let mid = ((rs.x + ls.x) / 2.0, (rs.y + ls.y) / 2.0);
     let width = dist(rs, ls, kp.aspect);
+    if width < MIN_WIDTH {
+        *arms = [None, None];
+        return unsolved().clamped();
+    }
     let scale = if cal.shoulder_width.is_finite() && cal.shoulder_width > MIN_WIDTH {
         width / cal.shoulder_width
     } else {
@@ -271,8 +381,8 @@ pub fn solve(kp: &Keypoints, cal: &Calibration) -> Pose {
         head_roll: eye_roll - torso_roll,
         torso_yaw: 0.0,
         torso_roll,
-        right_arm: solve_arm(&kp, &cal, Side::Right, torso_roll, arm_scale),
-        left_arm: solve_arm(&kp, &cal, Side::Left, torso_roll, arm_scale),
+        right_arm: solve_arm(&kp, &cal, Side::Right, torso_roll, arm_scale, &mut arms[0]),
+        left_arm: solve_arm(&kp, &cal, Side::Left, torso_roll, arm_scale, &mut arms[1]),
         x: 2.0 * (mid.0 - cx),
         y: -2.0 * (mid.1 - cy),
         scale,
@@ -537,10 +647,11 @@ mod tests {
         k.points[LEFT_SHOULDER].score = 0.1;
         let p = solve(&k, &cal());
         let expected = Pose {
-            confidence: (0.9 + 0.1 + 0.9) / 3.0,
+            confidence: UNSOLVED_CONFIDENCE,
             ..Pose::NEUTRAL
         };
         assert_eq!(p, expected);
+        assert!(p.confidence < MIN_SCORE);
     }
 
     #[test]
@@ -650,5 +761,270 @@ mod tests {
         c.observe(&k);
         let cal = c.calibration().unwrap();
         assert!(cal.center.0.is_finite() && cal.shoulder_width.is_finite());
+    }
+
+    fn all_finite(p: &Pose) -> bool {
+        let a = |a: &ArmPose| {
+            [a.pitch, a.roll, a.twist, a.elbow]
+                .iter()
+                .all(|v| v.is_finite())
+        };
+        a(&p.right_arm)
+            && a(&p.left_arm)
+            && [
+                p.head_yaw,
+                p.head_pitch,
+                p.head_roll,
+                p.torso_yaw,
+                p.torso_roll,
+                p.mouth_open,
+                p.eye_left,
+                p.eye_right,
+                p.x,
+                p.y,
+                p.scale,
+                p.confidence,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+
+    #[test]
+    fn hostile_point_stays_isolated_and_finite() {
+        let healthy = solve(&seated(), &cal());
+        // Un poignet droit corrompu ne touche ni la tete ni le bras gauche.
+        for b in [f32::NAN, f32::INFINITY, 1e9, f32::MAX] {
+            let mut k = seated();
+            k.points[RIGHT_WRIST].x = b;
+            k.points[RIGHT_WRIST].y = b;
+            let p = solve(&k, &cal());
+            assert!(all_finite(&p), "{b}: {p:?}");
+            assert_eq!(p.left_arm, healthy.left_arm);
+            assert_eq!(p.head_yaw, healthy.head_yaw);
+            assert_eq!(p.head_pitch, healthy.head_pitch);
+            assert_eq!(p.head_roll, healthy.head_roll);
+        }
+    }
+
+    #[test]
+    fn torso_roll_is_unwound_from_arms() {
+        // Epaules inclinees, bras pendants perpendiculaires a la ligne d'epaules : dans le
+        // repere du buste, le bras est au repos.
+        let (dx, dy) = (0.30_f32, 0.05_f32);
+        let phi = dy.atan2(dx);
+        let mut k = seated();
+        set(&mut k, RIGHT_SHOULDER, 0.35, 0.55);
+        set(&mut k, LEFT_SHOULDER, 0.35 + dx, 0.55 + dy);
+        let down = (-phi.sin(), phi.cos());
+        let at_len = |from: (f32, f32), l: f32| (from.0 + down.0 * l, from.1 + down.1 * l);
+        let e = at_len((0.35, 0.55), 0.2);
+        let w = at_len(e, 0.2);
+        set(&mut k, RIGHT_ELBOW, e.0, e.1);
+        set(&mut k, RIGHT_WRIST, w.0, w.1);
+        let cal = Calibration {
+            shoulder_width: dx.hypot(dy),
+            ..cal()
+        };
+        let p = solve(&k, &cal);
+        assert!(p.torso_roll < -0.1, "{p:?}");
+        let a = p.right_arm;
+        for v in [a.pitch, a.roll, a.twist, a.elbow] {
+            assert!(v.abs() < 0.05, "{p:?}");
+        }
+        // Via le rig : le poignet de l'avatar suit la ligne du buste, pas la verticale.
+        let wrist = at(&p, Part::RightArmLower, Vec3::new(-6.0, 12.0, 0.0));
+        let torso_wrist = at(&p, Part::Torso, Vec3::new(-6.0, 12.0, 0.0));
+        assert!(
+            wrist.distance(torso_wrist) < 0.3,
+            "{wrist:?} {torso_wrist:?}"
+        );
+    }
+
+    #[test]
+    fn recenter_at_other_distance_keeps_depth_estimate() {
+        let mut c = Calibrator::new();
+        c.observe(&seated());
+        // La personne s'eloigne (tout est reduit de moitie autour du centre) puis recentre.
+        let mut far = seated();
+        for p in &mut far.points {
+            p.x = 0.5 + (p.x - 0.5) * 0.5;
+            p.y = 0.55 + (p.y - 0.55) * 0.5;
+        }
+        c.recenter();
+        c.observe(&far);
+        let k = c.calibration().unwrap();
+        assert!((k.shoulder_width - 0.15).abs() < 1e-4, "{k:?}");
+        assert!((k.upper_arm - 0.1).abs() < 2e-3, "{k:?}");
+        assert!((k.forearm - 0.1).abs() < 2e-3, "{k:?}");
+        // Bras pendant tendu a cette distance : toujours a plat (pas vers la camera).
+        let p = solve(&far, &k);
+        assert!(p.right_arm.pitch.abs() < 0.1, "{p:?}");
+        assert!(p.right_arm.elbow.abs() < 0.1, "{p:?}");
+    }
+
+    #[test]
+    fn outlier_arm_lengths_are_ignored() {
+        let mut c = Calibrator::new();
+        c.observe(&seated());
+        let mut k = seated();
+        // Coude aberrant tres loin (score fiable) : plus de 2 largeurs d'epaules.
+        set(&mut k, RIGHT_ELBOW, 1.5, 1.5);
+        set(&mut k, LEFT_WRIST, 0.65, 1.5);
+        c.observe(&k);
+        let cal = c.calibration().unwrap();
+        assert!((cal.upper_arm - 0.2).abs() < 1e-3, "{cal:?}");
+        assert!((cal.forearm - 0.2).abs() < 1e-3, "{cal:?}");
+    }
+
+    #[test]
+    fn eye_fallback_is_continuous_with_ears() {
+        for dx in [0.01_f32, 0.02, 0.03, 0.05, -0.02] {
+            let mut k = seated();
+            set(&mut k, NOSE, 0.5 + dx, 0.36);
+            let with_ears = solve(&k, &cal()).head_yaw;
+            k.points[RIGHT_EAR].score = 0.0;
+            let fallback = solve(&k, &cal()).head_yaw;
+            assert!(
+                (with_ears - fallback).abs() < 0.25,
+                "dx {dx}: {with_ears} vs {fallback}"
+            );
+            assert_eq!(with_ears.signum(), fallback.signum());
+        }
+    }
+
+    #[test]
+    fn shoulder_loss_is_not_a_valid_detection() {
+        let mut k = seated();
+        k.points[LEFT_SHOULDER].score = 0.0;
+        assert!(solve(&k, &cal()).confidence < MIN_SCORE);
+        // Epaules confondues : corps non resolvable.
+        let mut k = seated();
+        set(&mut k, LEFT_SHOULDER, 0.35, 0.55);
+        let p = solve(&k, &cal());
+        assert!(p.confidence < MIN_SCORE && all_finite(&p), "{p:?}");
+    }
+
+    #[test]
+    fn shoulder_loss_holds_then_fades_through_filter() {
+        use crate::filter::PoseFilter;
+        const DT: f32 = 1.0 / 30.0;
+        let mut f = PoseFilter::new(0.0);
+        let mut moved = shifted(seated(), 0.2, 0.0);
+        set(&mut moved, RIGHT_ELBOW, 0.35, 0.75);
+        let mut last = Pose::NEUTRAL;
+        for _ in 0..60 {
+            last = f.update(Some(solve(&moved, &cal())), DT);
+        }
+        assert!(last.x > 0.3);
+        let mut lost = moved;
+        lost.points[LEFT_SHOULDER].score = 0.0;
+        let mut out = last;
+        // Tenue : environ 0,5 s, rien ne bouge.
+        for _ in 0..15 {
+            out = f.update(Some(solve(&lost, &cal())), DT);
+            assert!((out.x - last.x).abs() < 1e-3, "{out:?}");
+        }
+        // Puis fondu progressif, sans saut, jusqu'au neutre.
+        let mut prev = out.x;
+        for i in 0..20 {
+            out = f.update(Some(solve(&lost, &cal())), DT);
+            assert!(
+                out.x <= prev + 1e-6 && prev - out.x < 0.1,
+                "{i}: {prev} -> {}",
+                out.x
+            );
+            prev = out.x;
+        }
+        assert!(out.x.abs() < 1e-2, "{out:?}");
+    }
+
+    /// Bruit deterministe dans -1..1.
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    }
+
+    fn max_arm_jump(poses: &[ArmPose]) -> f32 {
+        poses
+            .windows(2)
+            .map(|w| angle_jump(w[0], w[1]))
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn noisy_arm_does_not_flip_with_hysteresis() {
+        // Avant-bras replie contre le haut du bras (cas antipodal) et bras presque a la
+        // verticale (changement de branche du tangage) : le bruit ne doit pas faire basculer.
+        let cases: [([f32; 2], [f32; 2]); 3] = [
+            ([-0.2, 0.0], [0.2, 0.0]),
+            ([-0.04, -0.2], [0.04, 0.2]),
+            ([-0.02, -0.19], [-0.02, -0.19]),
+        ];
+        for (n, (u, f)) in cases.iter().enumerate() {
+            let mut seed = 99 + n as u32;
+            let mut solver = Solver::new();
+            let (mut plain, mut kept) = (vec![], vec![]);
+            for _ in 0..400 {
+                let mut k = seated();
+                let e = (
+                    0.35 + u[0] + 0.004 * noise(&mut seed),
+                    0.55 + u[1] + 0.004 * noise(&mut seed),
+                );
+                let w = (
+                    e.0 + f[0] + 0.004 * noise(&mut seed),
+                    e.1 + f[1] + 0.004 * noise(&mut seed),
+                );
+                set(&mut k, RIGHT_ELBOW, e.0, e.1);
+                set(&mut k, RIGHT_WRIST, w.0, w.1);
+                plain.push(solve(&k, &cal()).right_arm);
+                kept.push(solver.solve(&k, &cal()).right_arm);
+            }
+            let (jp, jk) = (max_arm_jump(&plain), max_arm_jump(&kept));
+            assert!(jk < 0.6 * jp, "case {n}: hysteresis too weak {jk} vs {jp}");
+        }
+    }
+
+    #[test]
+    fn solver_follows_real_motion() {
+        // L'hysteresis ne fige pas un vrai mouvement : bras du repos a leve.
+        let mut solver = Solver::new();
+        let mut out = ArmPose::NEUTRAL;
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            let mut k = seated();
+            set(&mut k, RIGHT_ELBOW, 0.35 - 0.2 * t, 0.75 - 0.2 * t);
+            set(
+                &mut k,
+                RIGHT_WRIST,
+                0.35 - 0.2 * t - 0.1 * t,
+                0.95 - 0.5 * t,
+            );
+            out = solver.solve(&k, &cal()).right_arm;
+        }
+        let mut k = seated();
+        set(&mut k, RIGHT_ELBOW, 0.15, 0.55);
+        set(&mut k, RIGHT_WRIST, 0.05, 0.45);
+        assert!(
+            angle_jump(out, solve(&k, &cal()).right_arm) < 1e-3,
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn nearly_extended_hanging_arm_is_stable_under_noise() {
+        // |v| = 0.95 L : z varie vite avec le bruit ; la pose reste bornee et finie.
+        let mut seed = 7;
+        let mut solver = Solver::new();
+        let mut poses = vec![];
+        for _ in 0..300 {
+            let mut k = seated();
+            let y = 0.55 + 0.19 + 0.003 * noise(&mut seed);
+            set(&mut k, RIGHT_ELBOW, 0.35 + 0.003 * noise(&mut seed), y);
+            poses.push(solver.solve(&k, &cal()).right_arm);
+        }
+        assert!(poses
+            .iter()
+            .all(|a| a.pitch.is_finite() && a.pitch.abs() < 1.2));
+        assert!(max_arm_jump(&poses) < 1.0, "{}", max_arm_jump(&poses));
     }
 }

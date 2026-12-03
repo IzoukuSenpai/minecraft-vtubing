@@ -1,4 +1,5 @@
 //! Les 17 points du corps (ordre MoveNet / COCO).
+#![forbid(unsafe_code)]
 
 pub const KP_COUNT: usize = 17;
 // "left" = gauche de la personne (donc a droite dans l'image).
