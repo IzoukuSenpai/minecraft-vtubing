@@ -58,6 +58,7 @@ fn test_pose(seconds: f32) -> Pose {
         right_arm: ArmPose {
             pitch: -1.6,
             roll: 0.0,
+            twist: 0.0,
             elbow: 1.0 + 0.4 * wave,
         },
         ..Pose::NEUTRAL

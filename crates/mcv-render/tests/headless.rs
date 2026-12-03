@@ -421,6 +421,7 @@ fn writes_preview_png() {
         right_arm: ArmPose {
             pitch: -1.2,
             roll: 0.0,
+            twist: 0.0,
             elbow: 0.8,
         },
         ..Pose::NEUTRAL

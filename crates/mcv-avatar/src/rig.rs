@@ -1,8 +1,8 @@
 //! Squelette : une matrice par partie du corps.
 
 use crate::mesh::{Part, PART_COUNT};
-use crate::pose::{ArmPose, Pose};
-use glam::{Mat4, Vec3};
+use crate::pose::{ArmPose, Pose, Side};
+use glam::{Mat3, Mat4, Vec3};
 
 /// Matrices de transformation par partie (indexees par `Part as usize`).
 pub fn part_transforms(pose: &Pose) -> [Mat4; PART_COUNT] {
@@ -44,11 +44,14 @@ fn about(pivot: Vec3, rotation: Mat4) -> Mat4 {
 /// Haut du bras et avant-bras. `side` : -1 pour le bras droit (x negatif), +1 pour le gauche.
 fn arm(torso: &Mat4, shoulder: Vec3, a: ArmPose, side: f32) -> (Mat4, Mat4) {
     // pitch < 0 leve le bras vers l'avant (+Z); roll > 0 l'ecarte du corps.
+    // La torsion tourne autour de l'axe du bras (x = +-6), puis roll et pitch l'orientent.
+    let axis = Vec3::new(side * ARM_AXIS_X, shoulder.y, 0.0);
     let upper = *torso
         * about(
             shoulder,
             Mat4::from_rotation_z(side * a.roll) * Mat4::from_rotation_x(a.pitch),
-        );
+        )
+        * about(axis, Mat4::from_rotation_y(a.twist));
     // Le coude est a y = 18; elbow > 0 plie l'avant-bras vers l'avant (+Z).
     let elbow = Vec3::new(shoulder.x, ELBOW_Y, 0.0);
     let lower = upper * about(elbow, Mat4::from_rotation_x(-a.elbow));
@@ -57,6 +60,19 @@ fn arm(torso: &Mat4, shoulder: Vec3, a: ArmPose, side: f32) -> (Mat4, Mat4) {
 
 /// Hauteur du pivot du coude.
 const ELBOW_Y: f32 = 18.0;
+
+/// Abscisse (en valeur absolue) de l'axe du bras.
+const ARM_AXIS_X: f32 = 6.0;
+
+/// Directions monde (haut du bras, avant-bras) obtenues pour `pose` (buste neutre),
+/// a partir des os de repos (0, -1, 0). Meme composition que `arm`.
+pub(crate) fn arm_directions(side: Side, pose: ArmPose) -> (Vec3, Vec3) {
+    let a = pose.clamped();
+    let rest = Vec3::new(0.0, -1.0, 0.0);
+    let upper = Mat3::from_rotation_z(side.sign() * a.roll) * Mat3::from_rotation_x(a.pitch);
+    let forearm = upper * Mat3::from_rotation_y(a.twist) * Mat3::from_rotation_x(-a.elbow);
+    (upper * rest, forearm * rest)
+}
 
 #[cfg(test)]
 mod tests {
@@ -235,6 +251,210 @@ mod tests {
         let t = part_transforms(&pose);
         assert!(at(t[Part::RightArmUpper as usize], Vec3::new(-5.0, 12.0, 0.0)).x < -5.0);
         assert!(at(t[Part::LeftArmUpper as usize], Vec3::new(5.0, 12.0, 0.0)).x > 5.0);
+    }
+
+    fn pose_of(side: Side, arm: ArmPose) -> Pose {
+        match side {
+            Side::Right => Pose {
+                right_arm: arm,
+                ..Pose::NEUTRAL
+            },
+            Side::Left => Pose {
+                left_arm: arm,
+                ..Pose::NEUTRAL
+            },
+        }
+    }
+
+    /// Directions (haut du bras, avant-bras) mesurees sur les os de repos transformes.
+    fn measured(arm: ArmPose, side: Side) -> (Vec3, Vec3) {
+        let x = side.sign() * 6.0;
+        let t = part_transforms(&pose_of(side, arm));
+        let (u, l) = match side {
+            Side::Right => (Part::RightArmUpper, Part::RightArmLower),
+            Side::Left => (Part::LeftArmUpper, Part::LeftArmLower),
+        };
+        let shoulder = at(t[u as usize], Vec3::new(x, 24.0, 0.0));
+        let elbow_u = at(t[u as usize], Vec3::new(x, 18.0, 0.0));
+        let elbow_l = at(t[l as usize], Vec3::new(x, 18.0, 0.0));
+        let wrist = at(t[l as usize], Vec3::new(x, 12.0, 0.0));
+        assert!(elbow_u.distance(elbow_l) < 1e-3, "coude disjoint");
+        (
+            (elbow_u - shoulder).normalize(),
+            (wrist - elbow_l).normalize(),
+        )
+    }
+
+    fn mirror(v: Vec3) -> Vec3 {
+        Vec3::new(-v.x, v.y, v.z)
+    }
+
+    #[test]
+    fn neutral_twist_changes_nothing() {
+        let pose = pose_of(
+            Side::Right,
+            ArmPose {
+                pitch: -0.7,
+                roll: 0.5,
+                twist: 0.0,
+                elbow: 0.9,
+            },
+        );
+        let upper = part_transforms(&pose)[Part::RightArmUpper as usize];
+        let shoulder = Vec3::new(-5.0, 22.0, 0.0);
+        let expected = about(
+            shoulder,
+            Mat4::from_rotation_z(-0.5) * Mat4::from_rotation_x(-0.7),
+        );
+        assert!(upper.abs_diff_eq(expected, EPS));
+    }
+
+    #[test]
+    fn twist_alone_keeps_upper_arm_axis() {
+        for side in [Side::Right, Side::Left] {
+            let x = side.sign() * 6.0;
+            let pose = pose_of(
+                side,
+                ArmPose {
+                    twist: 1.0,
+                    ..ArmPose::NEUTRAL
+                },
+            );
+            let part = match side {
+                Side::Right => Part::RightArmUpper,
+                Side::Left => Part::LeftArmUpper,
+            };
+            let m = part_transforms(&pose)[part as usize];
+            let elbow = Vec3::new(x, 18.0, 0.0);
+            let wrist = Vec3::new(x, 12.0, 0.0);
+            assert!(at(m, elbow).abs_diff_eq(elbow, EPS));
+            assert!(at(m, wrist).abs_diff_eq(wrist, EPS));
+            // Un point hors de l'axe, lui, tourne.
+            let off = Vec3::new(x - 2.0, 18.0, 0.0);
+            assert!(at(m, off).distance(off) > 0.5);
+        }
+    }
+
+    #[test]
+    fn arm_directions_matches_part_transforms() {
+        let pose = ArmPose {
+            pitch: -0.8,
+            roll: 0.6,
+            twist: 0.7,
+            elbow: 1.1,
+        };
+        for side in [Side::Right, Side::Left] {
+            let (mu, ml) = measured(pose, side);
+            let (au, al) = arm_directions(side, pose);
+            assert!(mu.abs_diff_eq(au, 1e-4), "{mu:?} {au:?}");
+            assert!(ml.abs_diff_eq(al, 1e-4), "{ml:?} {al:?}");
+        }
+    }
+
+    #[test]
+    fn from_directions_rest_pose() {
+        let down = Vec3::new(0.0, -1.0, 0.0);
+        for side in [Side::Right, Side::Left] {
+            let p = ArmPose::from_directions(side, down, down);
+            assert!(p.pitch.abs() < 1e-3, "{p:?}");
+            assert!(p.roll.abs() < 1e-3, "{p:?}");
+            assert!(p.twist.abs() < 1e-3, "{p:?}");
+            assert!(p.elbow.abs() < 1e-3, "{p:?}");
+        }
+    }
+
+    /// Couples (haut du bras, avant-bras) pour le bras droit (exterieur = -X).
+    fn right_arm_cases() -> Vec<(Vec3, Vec3)> {
+        let v = Vec3::new;
+        vec![
+            // Tendu sur le cote.
+            (v(-1.0, 0.0, 0.0), v(-1.0, 0.0, 0.0)),
+            // Tendu vers l'avant.
+            (v(0.0, 0.0, 1.0), v(0.0, 0.0, 1.0)),
+            // Leve au-dessus de la tete (legerement vers l'avant : la borne de pitch
+            // -3.2 ne permet pas la verticale exacte a 0.05 rad pres).
+            (v(-0.4, 1.0, 0.4), v(-0.4, 1.0, 0.4)),
+            // Signe de la main : haut du bras horizontal, avant-bras vertical.
+            (v(-1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
+            // Main sur le bureau : haut du bras vers le bas, avant-bras vers la camera.
+            (v(0.0, -1.0, 0.0), v(0.0, 0.0, 1.0)),
+            // Main vers la camera.
+            (v(0.0, 0.0, 1.0), v(0.0, 0.0, 1.0)),
+            // Divers plausibles.
+            (v(-1.0, -1.0, 0.0), v(-1.0, -1.0, 0.0)),
+            (v(-0.5, -1.0, 0.5), v(0.0, -0.2, 1.0)),
+            (v(0.0, -1.0, 0.3), v(0.0, 0.5, 1.0)),
+            (v(-1.0, -0.3, 0.3), v(-0.3, 1.0, 0.2)),
+            (v(-0.6, 0.2, 1.0), v(-0.6, 0.2, 1.0)),
+            (v(-0.2, -1.0, 0.0), v(0.0, -0.5, 1.0)),
+            (v(-1.0, 0.5, 0.2), v(-1.0, 0.5, 0.2)),
+        ]
+    }
+
+    #[test]
+    fn from_directions_roundtrip() {
+        for (u, l) in right_arm_cases() {
+            for side in [Side::Right, Side::Left] {
+                let (uu, ll) = match side {
+                    Side::Right => (u, l),
+                    Side::Left => (mirror(u), mirror(l)),
+                };
+                let pose = ArmPose::from_directions(side, uu, ll);
+                let (gu, gl) = measured(pose, side);
+                let eu = gu.angle_between(uu.normalize());
+                let el = gl.angle_between(ll.normalize());
+                assert!(eu < 0.05, "{side:?} upper {uu:?}: {eu} ({pose:?})");
+                assert!(el < 0.05, "{side:?} lower {ll:?}: {el} ({pose:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn from_directions_handles_degenerate_input() {
+        let nan = Vec3::new(f32::NAN, 0.0, 1.0);
+        let inf = Vec3::new(f32::INFINITY, 1.0, 0.0);
+        let huge = Vec3::new(1e30, -1e30, 1e30);
+        let tiny = Vec3::new(1e-30, 0.0, 0.0);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let down = Vec3::new(0.0, -1.0, 0.0);
+        let cases = [
+            (Vec3::ZERO, Vec3::ZERO),
+            (nan, nan),
+            (inf, down),
+            (huge, huge),
+            (tiny, tiny),
+            (up, up),
+            (up, down),
+            (down, up),
+            (Vec3::Z, -Vec3::Z),
+            (Vec3::X, -Vec3::X),
+        ];
+        for (u, l) in cases {
+            for side in [Side::Right, Side::Left] {
+                let p = ArmPose::from_directions(side, u, l);
+                assert!(
+                    p.pitch.is_finite()
+                        && p.roll.is_finite()
+                        && p.twist.is_finite()
+                        && p.elbow.is_finite(),
+                    "{p:?}"
+                );
+                assert_eq!(p, p.clamped(), "hors bornes : {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_directions_respects_clamp() {
+        // Haut du bras vers l'interieur (a travers le buste), avant-bras vers l'arriere.
+        for side in [Side::Right, Side::Left] {
+            let inward = Vec3::new(-side.sign(), 0.0, 0.0);
+            let p = ArmPose::from_directions(side, inward, Vec3::new(0.0, 1.0, -1.0));
+            assert!((-3.2..=1.0).contains(&p.pitch), "{p:?}");
+            assert!((-0.2..=2.8).contains(&p.roll), "{p:?}");
+            assert!((-1.6..=1.6).contains(&p.twist), "{p:?}");
+            assert!((0.0..=2.4).contains(&p.elbow), "{p:?}");
+        }
     }
 
     #[test]

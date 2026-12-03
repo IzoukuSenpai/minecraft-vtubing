@@ -1,10 +1,31 @@
 //! Pose du personnage (angles en radians).
 
-/// Pose d'un bras. `elbow` : 0 = tendu.
+use crate::rig::arm_directions;
+use glam::{Mat3, Vec3};
+
+/// Cote du personnage (et non de l'ecran) : `Right` est le bras a x negatif.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Right,
+    Left,
+}
+
+impl Side {
+    /// -1 pour le bras droit (x negatif), +1 pour le gauche.
+    pub(crate) fn sign(self) -> f32 {
+        match self {
+            Side::Right => -1.0,
+            Side::Left => 1.0,
+        }
+    }
+}
+
+/// Pose d'un bras. `elbow` : 0 = tendu. `twist` : torsion du haut du bras autour de son axe.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArmPose {
     pub pitch: f32,
     pub roll: f32,
+    pub twist: f32,
     pub elbow: f32,
 }
 
@@ -12,15 +33,88 @@ impl ArmPose {
     pub const NEUTRAL: ArmPose = ArmPose {
         pitch: 0.0,
         roll: 0.0,
+        twist: 0.0,
         elbow: 0.0,
     };
 
-    fn clamped(self) -> ArmPose {
+    pub(crate) fn clamped(self) -> ArmPose {
         ArmPose {
             pitch: limit(self.pitch, -3.2, 1.0, 0.0),
             roll: limit(self.roll, -0.2, 2.8, 0.0),
+            twist: limit(self.twist, -1.6, 1.6, 0.0),
             elbow: limit(self.elbow, 0.0, 2.4, 0.0),
         }
+    }
+
+    /// Angles tels que, une fois passes a `part_transforms`, le haut du bras pointe vers
+    /// `upper` et l'avant-bras vers `lower` (vecteurs monde, +X droite ecran, +Y haut,
+    /// +Z camera ; non normalises acceptes). Entrees non finies ou nulles : repos (0, -1, 0).
+    /// Direction hors des bornes : on vise la pose bornee la plus proche.
+    pub fn from_directions(side: Side, upper: Vec3, lower: Vec3) -> ArmPose {
+        let u = unit_or_rest(upper);
+        let l = unit_or_rest(lower);
+        let s = side.sign();
+
+        // Haut du bras : U = (cos p sin a, -cos p cos a, -sin p) avec a = s * roll.
+        // Deux branches : p0 = asin(-Uz) et p1 = -pi - p0 (bras leve au-dessus de la tete).
+        let p0 = (-u.z).clamp(-1.0, 1.0).asin();
+        let mut best: Option<(f32, ArmPose)> = None;
+        for p in [p0, -std::f32::consts::PI - p0] {
+            let c = p.cos();
+            let a = if c.abs() < 1e-4 {
+                0.0
+            } else {
+                (u.x / c).atan2(-u.y / c)
+            };
+            let upper_pose = ArmPose {
+                pitch: p,
+                roll: s * a,
+                twist: 0.0,
+                elbow: 0.0,
+            }
+            .clamped();
+            // Avant-bras, dans le repere du haut du bras (roll et pitch deja bornes).
+            let rot = Mat3::from_rotation_z(s * upper_pose.roll)
+                * Mat3::from_rotation_x(upper_pose.pitch);
+            let local = rot.inverse() * l;
+            let elbow = (-local.y).clamp(-1.0, 1.0).acos();
+            let twist = if local.x.hypot(local.z) < 1e-4 {
+                0.0
+            } else {
+                local.x.atan2(local.z)
+            };
+            let pose = ArmPose {
+                twist,
+                elbow,
+                ..upper_pose
+            }
+            .clamped();
+            let (got_u, got_l) = arm_directions(side, pose);
+            let score = got_u.dot(u) + got_l.dot(l);
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, pose));
+            }
+        }
+        best.map_or(ArmPose::NEUTRAL, |(_, pose)| pose)
+    }
+}
+
+/// Normalise `v` ; vecteur nul ou non fini : direction de repos (0, -1, 0).
+fn unit_or_rest(v: Vec3) -> Vec3 {
+    const REST: Vec3 = Vec3::new(0.0, -1.0, 0.0);
+    if !v.is_finite() {
+        return REST;
+    }
+    // Mise a l'echelle prealable : evite le depassement de capacite du carre.
+    let m = v.abs().max_element();
+    if m < 1e-12 {
+        return REST;
+    }
+    let n = (v / m).normalize_or_zero();
+    if n == Vec3::ZERO {
+        REST
+    } else {
+        n
     }
 }
 
@@ -122,6 +216,7 @@ mod tests {
             right_arm: ArmPose {
                 pitch: -10.0,
                 roll: 10.0,
+                twist: 0.0,
                 elbow: -1.0,
             },
             eye_left: f32::NAN,
@@ -132,6 +227,21 @@ mod tests {
         assert_eq!(p.right_arm.roll, 2.8);
         assert_eq!(p.right_arm.elbow, 0.0);
         assert_eq!(p.eye_left, 1.0);
+    }
+
+    #[test]
+    fn clamped_twist_bounds_and_nan() {
+        let t = |v: f32| {
+            ArmPose {
+                twist: v,
+                ..ArmPose::NEUTRAL
+            }
+            .clamped()
+            .twist
+        };
+        assert_eq!(t(9.0), 1.6);
+        assert_eq!(t(-9.0), -1.6);
+        assert_eq!(t(f32::NAN), 0.0);
     }
 
     #[test]
