@@ -16,6 +16,8 @@ pub const USER_MASK: u32 = 0x0002_0007;
 pub const SERVICE_MASK: u32 = 0x000F_001F;
 /// Premier RID d'un compte utilisateur ordinaire.
 const MIN_USER_RID: u32 = 1000;
+/// RID de l'Administrateur integre.
+const BUILTIN_ADMIN_RID: u32 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -27,36 +29,50 @@ pub enum PolicyError {
     BadSid,
 }
 
-/// Forme `S-1-5-21-a-b-c-rid` uniquement (compte utilisateur local ou de
-/// domaine), composantes decimales canoniques tenant dans un `u32`, longueur
-/// bornee. Rien d'autre : pas d'espace, de parenthese, de point-virgule ni de
-/// caractere non ASCII, donc aucune injection possible dans le SDDL.
+/// Deux formes strictes, rien d'autre :
 ///
-/// Les comptes Entra ID (`S-1-12-1-...`) sont refuses pour l'instant : decision
-/// reportee aux Taches 4 et 9.
+/// - `S-1-5-21-a-b-c-rid` (compte local, Microsoft ou de domaine) avec
+///   `rid >= 1000` ou `rid == 500` (Administrateur integre : le SID vient du
+///   jeton du processus, pas d'une saisie ; les autres RID < 1000 et les RID de
+///   groupes 512, 513, 514... restent refuses) ;
+/// - `S-1-12-1-a-b-c-d` (compte Entra ID) : exactement quatre composantes.
+///
+/// Composantes decimales canoniques tenant dans un `u32`, longueur bornee. Pas
+/// d'espace, de parenthese, de point-virgule ni de caractere non ASCII, donc
+/// aucune injection possible dans le SDDL.
 pub fn validate_sid_string(sid: &str) -> bool {
     if sid.len() > MAX_SID_LEN || !sid.is_ascii() {
         return false;
     }
-    let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
-        return false;
-    };
-    let mut count = 0usize;
-    let mut last = 0u32;
+    if let Some(rest) = sid.strip_prefix("S-1-5-21-") {
+        return match parse_parts(rest) {
+            Some(parts) => match parts.as_slice() {
+                [_, _, _, rid] => *rid >= MIN_USER_RID || *rid == BUILTIN_ADMIN_RID,
+                _ => false,
+            },
+            None => false,
+        };
+    }
+    if let Some(rest) = sid.strip_prefix("S-1-12-1-") {
+        return parse_parts(rest).is_some_and(|parts| parts.len() == 4);
+    }
+    false
+}
+
+/// Composantes decimales canoniques (pas de signe, pas de zero en tete, pas
+/// de vide) tenant dans un `u32`, separees par `-`. Au plus 8 composantes.
+fn parse_parts(rest: &str) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
     for part in rest.split('-') {
-        count += 1;
         let canonical = !part.is_empty()
             && part.bytes().all(|b| b.is_ascii_digit())
             && (part == "0" || !part.starts_with('0'));
-        match part.parse::<u32>() {
-            Ok(v) if canonical => last = v,
-            _ => return false,
+        if !canonical || parts.len() >= 8 {
+            return None;
         }
+        parts.push(part.parse::<u32>().ok()?);
     }
-    // RID d'utilisateur (>= 1000) : refuse les RID de groupes (512 Admins de
-    // domaine, 513 "None" = tous les comptes locaux, 514...) et le compte
-    // integre 500, qui ne sont pas "l'utilisateur de l'app".
-    count == 4 && last >= MIN_USER_RID
+    Some(parts)
 }
 
 /// `O:LSD:P(A;;0xF001F;;;LS)(A;;0x20007;;;<SID>)...` : proprietaire
@@ -114,13 +130,14 @@ mod tests {
     #[test]
     fn sid_validation_rejects_injection() {
         assert!(validate_sid_string(SID));
-        for rid in ["500", "512", "513", "514", "999", "0"] {
+        for rid in ["512", "513", "514", "501", "999", "0"] {
             assert!(
                 !validate_sid_string(&format!("S-1-5-21-1-2-3-{rid}")),
                 "{rid}"
             );
         }
         assert!(validate_sid_string("S-1-5-21-1-2-3-1000"));
+        assert!(validate_sid_string("S-1-5-21-1-2-3-500"));
         assert!(validate_sid_string("S-1-5-21-0-0-0-1000"));
         let long_ok_prefix = format!("S-1-5-21-1-2-3-{}", "1".repeat(10_000));
         let bad = [
@@ -171,5 +188,84 @@ mod tests {
         assert_eq!(section_sddl(&many), Err(PolicyError::TooManySids));
         let huge = vec![SID; 10_000];
         assert_eq!(section_sddl(&huge), Err(PolicyError::TooManySids));
+    }
+
+    #[test]
+    fn builtin_administrator_is_accepted_only_as_exact_rid_500() {
+        assert!(validate_sid_string("S-1-5-21-1-2-3-500"));
+        for bad in [
+            "S-1-5-21-1-2-3-0500",
+            "S-1-5-21-1-2-3-+500",
+            "S-1-5-21-1-2-3-500 ",
+            "S-1-5-21-1-2-3-500)(A;;GA;;;WD",
+            "S-1-5-21-1-2-3-500-1",
+            "S-1-5-21-1-2-500",
+            "S-1-5-500",
+        ] {
+            assert!(!validate_sid_string(bad), "{bad:?}");
+        }
+        assert!(section_sddl(&["S-1-5-21-1-2-3-500"]).is_ok());
+    }
+
+    #[test]
+    fn entra_id_sid_is_accepted_in_its_strict_form_only() {
+        let ok = "S-1-12-1-1111111111-2222222222-3333333333-4000000000";
+        assert!(validate_sid_string(ok));
+        assert!(validate_sid_string("S-1-12-1-0-0-0-0"));
+        assert!(validate_sid_string("S-1-12-1-4294967295-1-2-3"));
+        let sddl = section_sddl(&[ok]).unwrap();
+        assert!(sddl.ends_with(&format!("(A;;0x20007;;;{ok})")), "{sddl}");
+        let long_tail = format!("S-1-12-1-1-2-3-{}", "1".repeat(10_000));
+        let bad = [
+            "S-1-12-1",
+            "S-1-12-1-",
+            "S-1-12-1-1",
+            "S-1-12-1-1-2-3",
+            "S-1-12-1-1-2-3-4-5",
+            "S-1-12-1-1-2-3-4-",
+            "S-1-12-1--2-3-4",
+            "S-1-12-1-01-2-3-4",
+            "S-1-12-1-+1-2-3-4",
+            "S-1-12-1--1-2-3-4",
+            "S-1-12-1-1-2-3-4294967296",
+            "S-1-12-1-1-2-3-99999999999999999999",
+            "S-1-12-1-1-2-3-4 ",
+            " S-1-12-1-1-2-3-4",
+            "S-1-12-1-1-2-3-4\n",
+            "S-1-12-1-1-2-3-4\0",
+            "S-1-12-1-1-2-3-4)(A;;GA;;;WD",
+            "S-1-12-1-1)(A;;GA;;;WD-2-3-4",
+            "S-1-12-1-1-2-3-\u{0661}",
+            "S-1-12-1-\u{ff11}-2-3-4",
+            "S-1-12-2-1-2-3-4",
+            "S-1-12-0-1-2-3-4",
+            "S-1-11-1-1-2-3-4",
+            "s-1-12-1-1-2-3-4",
+            long_tail.as_str(),
+        ];
+        for s in bad {
+            assert!(!validate_sid_string(s), "accepte a tort : {s:?}");
+            assert_eq!(section_sddl(&[s]), Err(PolicyError::BadSid), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn well_known_and_group_sids_stay_refused() {
+        for bad in [
+            "S-1-1-0",
+            "S-1-5-4",
+            "S-1-5-7",
+            "S-1-5-11",
+            "S-1-5-18",
+            "S-1-5-19",
+            "S-1-5-20",
+            "S-1-5-32-544",
+            "S-1-5-21-1-2-3-512",
+            "S-1-5-21-1-2-3-513",
+            "S-1-5-21-1-2-3-501",
+            "S-1-5-21-1-2-3-999",
+        ] {
+            assert!(!validate_sid_string(bad), "{bad}");
+        }
     }
 }

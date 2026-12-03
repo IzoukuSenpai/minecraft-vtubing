@@ -41,7 +41,11 @@ impl Sid {
         // succes le SID est alloue par `LocalAlloc`, repris par `LocalPtr`.
         let result = unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut sid) };
         match result {
-            Ok(()) if !sid.0.is_null() => Ok(Self(LocalPtr::new(sid.0))),
+            Ok(()) if !sid.0.is_null() => {
+                // SAFETY: bloc alloue par `ConvertStringSidToSidW`, a liberer
+                // par `LocalFree`, sans autre proprietaire.
+                Ok(Self(unsafe { LocalPtr::new(sid.0) }))
+            }
             _ => Err(SectionError::InvalidSid),
         }
     }
@@ -51,11 +55,13 @@ impl Sid {
     }
 }
 
-/// Egalite de deux SID valides (`EqualSid`).
-pub(super) fn sid_equal(a: PSID, b: PSID) -> bool {
-    // SAFETY: appele seulement avec des SID valides (valides par
-    // `IsValidSid` pour ceux lus dans une ACL, issus de `Sid::parse` ou d'un
-    // jeton pour les autres), vivants pendant l'appel.
+/// Egalite de deux SID (`EqualSid`).
+///
+/// # Safety
+/// `a` et `b` doivent pointer sur des SID valides (`IsValidSid`) et
+/// entierement lisibles, vivants pendant l'appel.
+pub(super) unsafe fn sid_equal(a: PSID, b: PSID) -> bool {
+    // SAFETY: precondition de la fonction.
     unsafe { EqualSid(a, b) }.is_ok()
 }
 
@@ -66,14 +72,16 @@ pub(super) fn sid_to_string(sid: PSID) -> Result<String, SectionError> {
     // pointeur de sortie valide. La chaine rendue est a liberer par
     // `LocalFree` : reprise par `LocalPtr` juste apres.
     let result = unsafe { ConvertSidToStringSidW(sid, &mut text) };
-    let _owner = LocalPtr::new(text.0.cast::<c_void>());
+    // SAFETY: chaine allouee par `ConvertSidToStringSidW`, a liberer par
+    // `LocalFree`, sans autre proprietaire.
+    let _owner = unsafe { LocalPtr::new(text.0.cast::<c_void>()) };
     result.map_err(|e| SectionError::from_windows(&e))?;
     if text.is_null() {
-        return Err(SectionError::Os(0));
+        return Err(SectionError::BadData);
     }
     // SAFETY: `text` est une chaine UTF-16 terminee par NUL rendue par le
     // systeme, vivante tant que `_owner` n'est pas libere (apres cette ligne).
-    unsafe { text.to_string() }.map_err(|_| SectionError::Os(0))
+    unsafe { text.to_string() }.map_err(|_| SectionError::BadData)
 }
 
 /// SID de l'utilisateur d'un jeton (`TokenUser`), en chaine.
@@ -84,7 +92,7 @@ fn token_user_sid(token: &OwnedHandle) -> Result<String, SectionError> {
     // ERROR_INSUFFICIENT_BUFFER est attendu et ignore.
     let _ = unsafe { GetTokenInformation(token.raw(), TokenUser, None, 0, &mut needed) };
     if needed == 0 || needed > MAX_TOKEN_USER_BYTES {
-        return Err(SectionError::Os(needed));
+        return Err(SectionError::BadData);
     }
     // Tampon de u64 : alignement 8, suffisant pour TOKEN_USER.
     let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
@@ -122,7 +130,8 @@ pub fn current_user_sid() -> Result<String, SectionError> {
     // `OwnedHandle` (fermee au `Drop`).
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }
         .map_err(|e| SectionError::from_windows(&e))?;
-    let token = OwnedHandle::new(token);
+    // SAFETY: poignee de jeton que `OpenProcessToken` vient de rendre.
+    let token = unsafe { OwnedHandle::new(token) };
     token_user_sid(&token)
 }
 
@@ -137,7 +146,8 @@ pub(super) fn thread_token_sid_raw() -> Option<String> {
     // d'usurpation de niveau Identification. Poignee reprise par
     // `OwnedHandle` ; un thread qui n'usurpe personne echoue (ERROR_NO_TOKEN).
     unsafe { OpenThreadToken(thread, TOKEN_QUERY, true, &mut token) }.ok()?;
-    let token = OwnedHandle::new(token);
+    // SAFETY: poignee de jeton que `OpenThreadToken` vient de rendre.
+    let token = unsafe { OwnedHandle::new(token) };
     token_user_sid(&token).ok()
 }
 
@@ -145,7 +155,17 @@ pub(super) fn thread_token_sid_raw() -> Option<String> {
 /// courant (le Frame Server usurpe-t-il l'appelant ? a valider avec la vraie
 /// DLL, Tache 5). `None` si le thread n'usurpe personne, si le jeton est
 /// illisible, ou si le SID n'est pas un compte utilisateur accepte par
-/// `validate_sid_string` (LocalService lui-meme, anonyme, Entra ID...).
+/// `validate_sid_string` (LocalService lui-meme, SYSTEM, anonyme, groupes...).
+///
+/// **`None` signifie "pas de camera pour ce client" : l'appelant echoue ferme**
+/// (ne cree aucune section, sert l'image de remplacement). Ne jamais deduire un
+/// SID d'une autre source (processus, session, nom) en repli.
+///
+/// Niveau d'usurpation : non lu, volontairement. `OpenThreadToken` refuse un
+/// jeton de niveau Anonymous, `OpenAsSelf = true` permet de lire le SID d'un
+/// jeton de niveau Identification (suffisant : on ne s'en sert que pour
+/// l'identite, jamais pour agir au nom du client), et la politique rejette
+/// LocalService, SYSTEM et anonyme.
 pub fn local_user_sid_from_thread_token() -> Option<String> {
     let sid = thread_token_sid_raw()?;
     validate_sid_string(&sid).then_some(sid)
@@ -214,8 +234,10 @@ mod tests {
         let a = Sid::parse("S-1-5-19").unwrap();
         let b = Sid::parse("S-1-5-19").unwrap();
         let c = Sid::parse("S-1-5-18").unwrap();
-        assert!(sid_equal(a.psid(), b.psid()));
-        assert!(!sid_equal(a.psid(), c.psid()));
+        // SAFETY: SID valides issus de `Sid::parse`, vivants.
+        assert!(unsafe { sid_equal(a.psid(), b.psid()) });
+        // SAFETY: idem.
+        assert!(!unsafe { sid_equal(a.psid(), c.psid()) });
         assert_eq!(sid_to_string(a.psid()).unwrap(), "S-1-5-19");
     }
 }

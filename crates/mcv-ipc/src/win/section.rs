@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+    GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
@@ -18,7 +18,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
     FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
-    PAGE_READWRITE,
+    MEM_COMMIT, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 
@@ -198,9 +198,33 @@ fn security_descriptor(sddl: &str) -> Result<LocalPtr, SectionError> {
             None,
         )
     };
-    let guard = LocalPtr::new(sd.0);
+    // SAFETY: descripteur alloue par la conversion (nul en cas d'echec), a
+    // liberer par `LocalFree`, sans autre proprietaire.
+    let guard = unsafe { LocalPtr::new(sd.0) };
     result.map_err(|e| SectionError::from_windows(&e))?;
     Ok(guard)
+}
+
+/// Construit les `SECURITY_ATTRIBUTES` (descripteur depuis `sddl`, poignee NON
+/// heritable) et les passe a `f` ; le descripteur vit pendant l'appel.
+fn with_attributes<T>(
+    sddl: &str,
+    f: impl FnOnce(&SECURITY_ATTRIBUTES) -> T,
+) -> Result<T, SectionError> {
+    let sd = security_descriptor(sddl)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr(),
+        bInheritHandle: BOOL(0),
+    };
+    Ok(f(&attributes))
+}
+
+/// Remet a zero le code d'erreur du thread : `ERROR_ALREADY_EXISTS` n'est lu
+/// qu'apres un appel precede de ceci (la doc ne promet pas la remise a zero).
+fn clear_last_error() {
+    // SAFETY: ecriture du code d'erreur du thread courant, sans condition.
+    unsafe { SetLastError(ERROR_SUCCESS) };
 }
 
 fn last_error() -> u32 {
@@ -218,32 +242,29 @@ fn create_raw(
     size: usize,
 ) -> Result<(OwnedHandle, bool), SectionError> {
     validate_name(ns, name)?;
-    let sd = security_descriptor(sddl)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.as_ptr(),
-        bInheritHandle: BOOL(0),
-    };
     let name = wide(name);
     let size = size as u64;
-    // SAFETY: `INVALID_HANDLE_VALUE` demande une section adossee a la
-    // pagefile ; `attributes` (descripteur valide vivant via `sd`, poignee non
-    // heritable) et `name` (UTF-16 terminee par NUL, valide) vivent pendant
-    // l'appel. La poignee rendue est reprise par `OwnedHandle`.
-    let result = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            Some(&attributes),
-            PAGE_READWRITE,
-            (size >> 32) as u32,
-            size as u32,
-            PCWSTR(name.as_ptr()),
-        )
-    };
-    // Lu immediatement : ERROR_ALREADY_EXISTS accompagne un succes.
-    let already = last_error() == ERROR_ALREADY_EXISTS.0;
+    let (result, already) = with_attributes(sddl, |attributes| {
+        clear_last_error();
+        // SAFETY: `INVALID_HANDLE_VALUE` demande une section adossee a la
+        // pagefile ; `attributes` (descripteur valide, poignee non heritable)
+        // et `name` (UTF-16 terminee par NUL, valide) vivent pendant l'appel.
+        let result = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                Some(attributes),
+                PAGE_READWRITE,
+                (size >> 32) as u32,
+                size as u32,
+                PCWSTR(name.as_ptr()),
+            )
+        };
+        // Lu immediatement : ERROR_ALREADY_EXISTS accompagne un succes.
+        (result, last_error() == ERROR_ALREADY_EXISTS.0)
+    })?;
     let handle = result.map_err(|e| SectionError::from_windows(&e))?;
-    Ok((OwnedHandle::new(handle), already))
+    // SAFETY: poignee que `CreateFileMappingW` vient de rendre.
+    Ok((unsafe { OwnedHandle::new(handle) }, already))
 }
 
 /// Verifie, sur la poignee, que le proprietaire et la DACL sont exactement
@@ -268,21 +289,29 @@ fn verify_handle(handle: HANDLE, expected: &Expected) -> Result<(), SectionError
             Some(&mut sd),
         )
     };
-    let _sd = LocalPtr::new(sd.0);
+    // SAFETY: descripteur alloue par `GetSecurityInfo` (nul en cas d'echec),
+    // a liberer par `LocalFree`, sans autre proprietaire.
+    let _sd = unsafe { LocalPtr::new(sd.0) };
     if status != ERROR_SUCCESS {
         return Err(SectionError::from_win32(status.0));
     }
-    if owner.0.is_null() || !sid_equal(owner, expected.owner.psid()) {
+    // SAFETY: `owner` pointe dans `sd` (vivant) ; le SID attendu vient de
+    // `Sid::parse`, vivant.
+    if owner.0.is_null() || !unsafe { sid_equal(owner, expected.owner.psid()) } {
         return Err(SectionError::WrongOwner);
     }
     // DACL nulle = acces total pour tous : refus.
     if dacl.is_null() {
         return Err(SectionError::UnexpectedAcl);
     }
-    verify_dacl(dacl, &expected.aces)
+    // SAFETY: `dacl` est non nulle, rendue par `GetSecurityInfo`, et vit
+    // autant que `sd` (garde `_sd`, jusqu'a la fin de cette fonction).
+    unsafe { verify_dacl(dacl, &expected.aces) }
 }
 
-fn verify_dacl(dacl: *mut ACL, expected: &[(Sid, u32)]) -> Result<(), SectionError> {
+/// # Safety
+/// `dacl` doit pointer sur une ACL valide et vivante (rendue par le noyau).
+unsafe fn verify_dacl(dacl: *mut ACL, expected: &[(Sid, u32)]) -> Result<(), SectionError> {
     let mut info = ACL_SIZE_INFORMATION::default();
     // SAFETY: `dacl` est une ACL valide rendue par `GetSecurityInfo` (vivante
     // tant que son descripteur l'est) ; `info` est une structure de sortie de
@@ -308,7 +337,9 @@ fn verify_dacl(dacl: *mut ACL, expected: &[(Sid, u32)]) -> Result<(), SectionErr
         if ace.is_null() {
             return Err(SectionError::UnexpectedAcl);
         }
-        let slot = match_ace(ace, expected, &matched)?;
+        // SAFETY: `ace` vient de `GetAce` sur une ACL valide (precondition) :
+        // il pointe sur un ACE entierement contenu dans cette ACL.
+        let slot = unsafe { match_ace(ace, expected, &matched) }?;
         if let Some(flag) = matched.get_mut(slot) {
             *flag = true;
         }
@@ -323,8 +354,13 @@ fn verify_dacl(dacl: *mut ACL, expected: &[(Sid, u32)]) -> Result<(), SectionErr
 
 /// Un ACE doit etre un ACCESS_ALLOWED sans drapeau (ni heritage, ni
 /// "herite"), de taille coherente, avec un SID valide egal a une entree
-/// attendue non encore consommee, et le masque EXACT attendu.
-fn match_ace(
+/// attendue non encore consommee, et le masque EXACT attendu. Taille d'ACE
+/// exactement `8 + longueur du SID` (aucun octet en trop).
+///
+/// # Safety
+/// `ace` doit pointer sur un ACE d'une ACL valide, vivante, dont la taille
+/// declaree est entierement lisible.
+unsafe fn match_ace(
     ace: *mut c_void,
     expected: &[(Sid, u32)],
     matched: &[bool],
@@ -352,7 +388,7 @@ fn match_ace(
     // SAFETY: au moins 8 octets de SID sont lisibles (verifie) ; `GetLengthSid`
     // ne lit que la revision et le nombre de sous-autorites (octets 0 et 1).
     let sid_len = unsafe { GetLengthSid(sid) } as usize;
-    if sid_len < MIN_SID_BYTES || ACE_SID_OFFSET + sid_len > ace_size {
+    if sid_len < MIN_SID_BYTES || ACE_SID_OFFSET + sid_len != ace_size {
         return Err(SectionError::UnexpectedAcl);
     }
     // SAFETY: le SID tient entierement dans l'ACE (verifie ci-dessus).
@@ -361,7 +397,9 @@ fn match_ace(
     }
     for (slot, (want_sid, want_mask)) in expected.iter().enumerate() {
         let taken = matched.get(slot).copied().unwrap_or(true);
-        if !taken && sid_equal(sid, want_sid.psid()) {
+        // SAFETY: `sid` est valide (`IsValidSid`) et contenu dans l'ACE ; le
+        // SID attendu vient de `Sid::parse`.
+        if !taken && unsafe { sid_equal(sid, want_sid.psid()) } {
             return if mask == *want_mask {
                 Ok(slot)
             } else {
@@ -405,6 +443,11 @@ fn map_checked(handle: OwnedHandle, created: bool) -> Result<Section, SectionErr
     if info.RegionSize < section_len() {
         return Err(SectionError::TooSmall);
     }
+    // Defense en profondeur : pages validees et en lecture-ecriture (une
+    // section partiellement reservee ferait planter l'app au lieu d'echouer).
+    if info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE {
+        return Err(SectionError::BadData);
+    }
     // Longueur exposee = celle du protocole, jamais l'arrondi a la page.
     mapped.words = section_len() / 8;
     Ok(Section {
@@ -438,7 +481,8 @@ fn open_in(ns: Namespace, name: &str, expected: &Expected) -> Result<Section, Se
     // par `OwnedHandle`.
     let handle = unsafe { OpenFileMappingW(OPEN_ACCESS, false, PCWSTR(name.as_ptr())) }
         .map_err(|e| SectionError::from_windows(&e))?;
-    let handle = OwnedHandle::new(handle);
+    // SAFETY: poignee que `OpenFileMappingW` vient de rendre.
+    let handle = unsafe { OwnedHandle::new(handle) };
     verify_handle(handle.raw(), expected)?;
     map_checked(handle, false)
 }
@@ -463,12 +507,30 @@ pub fn open_section_verified(name: &str, user_sid: &str) -> Result<Section, Sect
     open_in(Namespace::Global, name, &expected)
 }
 
-/// Verrou d'ecrivain unique : un mutex nomme (`<section>-w`), cree par
-/// l'ecrivain avec une DACL reservee a son utilisateur. On ne l'acquiert pas :
-/// c'est son EXISTENCE qui marque l'ecrivain, il disparait avec le dernier
-/// handle, donc avec le processus (crash compris), sans abandon ni thread
-/// proprietaire. Un second createur voit `ERROR_ALREADY_EXISTS`, ce qui n'est cru qu'apres
-/// verification du proprietaire et de la DACL de l'objet existant.
+/// Nom du verrou d'ecrivain pour une section : TOUJOURS dans l'espace de
+/// noms de la session (`Local\\`), jamais `Global\\`. Un compte non privilegie
+/// peut creer un mutex `Global\\` portant le nom (deterministe) du verrou d'un
+/// autre utilisateur et le tenir ouvert : deni de service inter-utilisateurs.
+/// En `Local\\`, un autre compte d'une AUTRE session n'atteint pas l'objet ;
+/// limites connues : (1) une instance d'ecrivain par session et non par
+/// machine (deux sessions du meme utilisateur peuvent ecrire en meme temps) ;
+/// (2) un autre compte lance dans la MEME session (`runas`) peut encore
+/// squatter le nom : deni de service seulement, jamais d'acces a la section.
+fn writer_lock_name(ns: Namespace, name: &str) -> Result<String, SectionError> {
+    validate_name(ns, name)?;
+    let hex = name
+        .strip_prefix(ns.prefix())
+        .ok_or(SectionError::InvalidName)?;
+    Ok(format!("Local\\MCV-v1-{hex}-w"))
+}
+
+/// Verrou d'ecrivain unique : un mutex nomme (`Local\\MCV-v1-<hash>-w`), cree
+/// par l'ecrivain avec une DACL reservee a son utilisateur. On ne l'acquiert
+/// pas : c'est son EXISTENCE qui marque l'ecrivain, il disparait avec le
+/// dernier handle, donc avec le processus (crash compris), sans abandon ni
+/// thread proprietaire. Un second createur voit `ERROR_ALREADY_EXISTS`, ce
+/// qui n'est cru qu'apres verification du proprietaire et de la DACL de
+/// l'objet existant.
 struct WriterLock {
     _handle: OwnedHandle,
 }
@@ -500,20 +562,19 @@ impl WriterLock {
         sddl: &str,
         expected: &Expected,
     ) -> Result<Self, SectionError> {
-        validate_name(ns, name)?;
-        let sd = security_descriptor(sddl)?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.as_ptr(),
-            bInheritHandle: BOOL(0),
-        };
-        let lock_name = wide(&format!("{name}-w"));
-        // SAFETY: `attributes` (descripteur valide vivant via `sd`, poignee non
-        // heritable) et `lock_name` (UTF-16 terminee par NUL) vivent pendant
-        // l'appel ; pas de propriete initiale ; poignee reprise par `OwnedHandle`.
-        let result = unsafe { CreateMutexW(Some(&attributes), false, PCWSTR(lock_name.as_ptr())) };
-        let already = last_error() == ERROR_ALREADY_EXISTS.0;
-        let handle = OwnedHandle::new(result.map_err(|e| SectionError::from_windows(&e))?);
+        let lock_name = wide(&writer_lock_name(ns, name)?);
+        let (result, already) = with_attributes(sddl, |attributes| {
+            clear_last_error();
+            // SAFETY: `attributes` (descripteur valide, poignee non heritable)
+            // et `lock_name` (UTF-16 terminee par NUL) vivent pendant l'appel ;
+            // pas de propriete initiale.
+            let result =
+                unsafe { CreateMutexW(Some(attributes), false, PCWSTR(lock_name.as_ptr())) };
+            (result, last_error() == ERROR_ALREADY_EXISTS.0)
+        })?;
+        let handle = result.map_err(|e| SectionError::from_windows(&e))?;
+        // SAFETY: poignee que `CreateMutexW` vient de rendre.
+        let handle = unsafe { OwnedHandle::new(handle) };
         verify_handle(handle.raw(), expected)?;
         if already {
             // `handle` est ferme ici : on n'a rien acquis, l'autre ecrivain garde le sien.
@@ -542,7 +603,8 @@ impl WriterSection {
 }
 
 /// Cote app : comme `open_section_verified`, apres avoir pris le verrou
-/// d'ecrivain unique (`WriterBusy` si une autre instance ecrit deja).
+/// d'ecrivain unique (`WriterBusy` si une autre instance ecrit deja ;
+/// transitoire apres un plantage : reessayer).
 /// `user_sid` doit etre celui du processus courant (`InvalidSid` sinon).
 pub fn open_section_for_writing(name: &str, user_sid: &str) -> Result<WriterSection, SectionError> {
     let expected = Expected::production(&[user_sid])?;

@@ -16,6 +16,6 @@ pub mod layout;
 pub mod path_policy;
 pub mod policy;
 pub mod ring;
-#[cfg(feature = "win")]
+#[cfg(all(windows, feature = "win"))]
 #[allow(unsafe_code)]
 pub mod win;

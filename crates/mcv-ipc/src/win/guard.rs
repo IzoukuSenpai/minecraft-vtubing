@@ -16,8 +16,12 @@ unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
-    /// Prend possession de `handle` (obtenue d'un appel qui vient de reussir).
-    pub(super) fn new(handle: HANDLE) -> Self {
+    /// Prend possession de `handle`.
+    ///
+    /// # Safety
+    /// `handle` doit etre une poignee valide, obtenue d'un appel qui vient de
+    /// reussir, dont l'appelant cede la propriete (aucune autre fermeture).
+    pub(super) unsafe fn new(handle: HANDLE) -> Self {
         Self(handle)
     }
 
@@ -40,7 +44,11 @@ pub(super) struct LocalPtr(*mut c_void);
 
 impl LocalPtr {
     /// Prend possession de `ptr` (nul accepte : alors rien n'est libere).
-    pub(super) fn new(ptr: *mut c_void) -> Self {
+    ///
+    /// # Safety
+    /// `ptr` doit etre nul ou un bloc alloue par `LocalAlloc` (ou une API Win32
+    /// dont la doc demande `LocalFree`), sans autre proprietaire.
+    pub(super) unsafe fn new(ptr: *mut c_void) -> Self {
         Self(ptr)
     }
 

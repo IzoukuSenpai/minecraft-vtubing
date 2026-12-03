@@ -49,9 +49,15 @@ pub enum SectionError {
     /// un RID < 1000) ou different de celui du processus pour l'ecrivain.
     #[error("invalid sid")]
     InvalidSid,
-    /// Un autre ecrivain tient deja cette section.
+    /// Un autre ecrivain tient deja cette section (de la meme session et du
+    /// meme utilisateur). Transitoire apres un plantage de l'app (le processus
+    /// plante peut rester en vie quelques secondes sous le rapport d'erreurs
+    /// Windows) : l'appelant doit reessayer, pas afficher une erreur definitive.
     #[error("writer busy")]
     WriterBusy,
+    /// Donnee systeme inattendue (conversion de chaine ou de jeton impossible).
+    #[error("unexpected system data")]
+    BadData,
 }
 
 impl SectionError {

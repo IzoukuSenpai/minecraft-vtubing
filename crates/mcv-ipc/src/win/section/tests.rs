@@ -418,9 +418,11 @@ fn a_different_object_type_under_the_name_fails_closed() {
     // SAFETY: nom UTF-16 termine par NUL vivant pendant l'appel ; pas de
     // descripteur (defaut du processus) ; poignee reprise par `OwnedHandle`.
     let mutex = unsafe { CreateMutexW(None, false, PCWSTR(wide_name.as_ptr())) }.unwrap();
-    let _squatter = OwnedHandle::new(mutex);
+    // SAFETY: poignee que `CreateMutexW` vient de rendre.
+    let _squatter = unsafe { OwnedHandle::new(mutex) };
     let result = open_in(Namespace::Local, &name, &expected_for_test(&me));
-    assert!(result.is_err());
+    // ERROR_INVALID_HANDLE (6) : le nom designe un objet d'un autre type.
+    assert_eq!(result.err(), Some(SectionError::Os(6)));
 }
 
 // --------------------------------------------------------- identite et taille
@@ -445,23 +447,30 @@ fn current_user_sid_is_well_formed() {
 }
 
 #[test]
-fn entra_id_account_is_refused_by_the_policy() {
-    // Un compte Entra ID (`S-1-12-1-...`) n'est pas accepte : aucune API de ce
-    // module n'accepte ce SID.
-    let entra = "S-1-12-1-1111111111-2222222222-3333333333-4444444444";
-    assert!(!validate_sid_string(entra));
-    assert_eq!(
-        open_section_verified("Global\\MCV-v1-00000000000000000000000000000000", entra).err(),
-        Some(SectionError::InvalidSid)
-    );
-    assert_eq!(
-        open_section_for_writing("Global\\MCV-v1-00000000000000000000000000000000", entra).err(),
-        Some(SectionError::InvalidSid)
-    );
-    assert_eq!(
-        create_section("Global\\MCV-v1-00000000000000000000000000000000", &[entra]).err(),
-        Some(SectionError::InvalidSid)
-    );
+fn entra_id_and_builtin_admin_accounts_are_accepted_by_the_policy() {
+    let entra = "S-1-12-1-1111111111-2222222222-3333333333-4000000000";
+    for sid in [entra, "S-1-5-21-1-2-3-500"] {
+        assert!(validate_sid_string(sid), "{sid}");
+        assert!(Expected::production(&[sid]).is_ok(), "{sid}");
+        assert!(section_sddl(&[sid]).is_ok(), "{sid}");
+        // Un nom invalide est refuse avant tout appel systeme.
+        assert_eq!(
+            open_section_verified("Global\\MCV-v1-bad", sid).err(),
+            Some(SectionError::InvalidName)
+        );
+    }
+    // Le SID Entra peut etre l'utilisateur d'un descripteur reel.
+    let _g = serial();
+    let me = me();
+    let name = unique_name();
+    let aces = [
+        (LS, SERVICE_MASK),
+        (entra, USER_MASK),
+        (me.as_str(), SERVICE_MASK),
+    ];
+    let _planted = hostile(&name, &sddl(&me, &aces), section_len());
+    let expected = Expected::new(&me, &aces).unwrap();
+    assert!(open_in(Namespace::Local, &name, &expected).is_ok());
 }
 
 #[test]
@@ -675,7 +684,7 @@ fn production_entry_points_refuse_bad_sids() {
         "",
         "S-1-1-0",
         "S-1-5-18",
-        "S-1-5-21-1-2-3-500",
+        "S-1-5-21-1-2-3-501",
         "S-1-5-21-1)(A;;GA;;;WD",
         long.as_str(),
     ] {
@@ -751,7 +760,11 @@ fn raw_ace(kind: u8, flags: u8, size_override: Option<u16>, mask: u32, sid: &Sid
 fn ace_parser_accepts_only_the_exact_ace() {
     let user = Sid::parse(FAKE_USER).unwrap();
     let expected = vec![(Sid::parse(FAKE_USER).unwrap(), USER_MASK)];
-    let check = |mut ace: Vec<u32>| match_ace(ace.as_mut_ptr().cast(), &expected, &[false]);
+    let check = |mut ace: Vec<u32>| {
+        // SAFETY: `ace` est un ACE bien forme dont la taille declaree est
+        // lisible (tampon `Vec<u32>` vivant pendant l'appel).
+        unsafe { match_ace(ace.as_mut_ptr().cast(), &expected, &[false]) }
+    };
     assert_eq!(check(raw_ace(0, 0, None, USER_MASK, &user)), Ok(0));
     let rejected = [
         ("deny type", raw_ace(1, 0, None, USER_MASK, &user)),
@@ -768,6 +781,10 @@ fn ace_parser_accepts_only_the_exact_ace() {
         (
             "size cuts the sid",
             raw_ace(0, 0, Some(20), USER_MASK, &user),
+        ),
+        (
+            "trailing bytes after the sid",
+            raw_ace(0, 0, Some(40), USER_MASK, &user),
         ),
         (
             "other sid",
@@ -790,7 +807,8 @@ fn ace_parser_accepts_only_the_exact_ace() {
     // Une entree attendue deja consommee ne peut pas servir deux fois.
     let mut ace = raw_ace(0, 0, None, USER_MASK, &user);
     assert_eq!(
-        match_ace(ace.as_mut_ptr().cast(), &expected, &[true]),
+        // SAFETY: ACE bien forme dans un tampon vivant.
+        unsafe { match_ace(ace.as_mut_ptr().cast(), &expected, &[true]) },
         Err(SectionError::UnexpectedAcl)
     );
 }
@@ -816,22 +834,20 @@ fn real_pc_global_section_created_by_local_service_is_accepted() {
 // ------------------------------------- verrou d'ecrivain : objet etranger
 
 fn lock_name(name: &str) -> String {
-    format!("{name}-w")
+    writer_lock_name(Namespace::Local, name).unwrap()
 }
 
 /// Cree un mutex hostile sous le nom du verrou de `name`.
 fn hostile_mutex(name: &str, descriptor: &str) -> OwnedHandle {
-    let sd = security_descriptor(descriptor).unwrap();
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.as_ptr(),
-        bInheritHandle: BOOL(0),
-    };
     let wide_name = wide(&lock_name(name));
-    // SAFETY: descripteur valide vivant via `sd`, nom UTF-16 termine par NUL.
-    let handle =
-        unsafe { CreateMutexW(Some(&attributes), false, PCWSTR(wide_name.as_ptr())) }.unwrap();
-    OwnedHandle::new(handle)
+    let handle = with_attributes(descriptor, |attributes| {
+        // SAFETY: attributs valides, nom UTF-16 termine par NUL.
+        unsafe { CreateMutexW(Some(attributes), false, PCWSTR(wide_name.as_ptr())) }
+    })
+    .unwrap()
+    .unwrap();
+    // SAFETY: poignee que `CreateMutexW` vient de rendre.
+    unsafe { OwnedHandle::new(handle) }
 }
 
 #[test]
@@ -884,4 +900,104 @@ fn own_existing_writer_lock_is_still_reported_busy() {
         WriterLock::acquire(Namespace::Local, &name, &me).err(),
         Some(SectionError::WriterBusy)
     );
+}
+
+// ------------------------------------------------------------- fix round 1
+
+#[test]
+fn writer_lock_is_session_local_even_for_a_global_section() {
+    // Un compte non privilegie pourrait squatter un nom `Global\` : le verrou
+    // n'y est donc jamais.
+    let hex = "0123456789abcdef0123456789abcdef";
+    let global = format!("Global\\MCV-v1-{hex}");
+    assert_eq!(
+        writer_lock_name(Namespace::Global, &global).unwrap(),
+        format!("Local\\MCV-v1-{hex}-w")
+    );
+    assert!(!writer_lock_name(Namespace::Global, &global)
+        .unwrap()
+        .starts_with("Global"));
+    assert_eq!(
+        writer_lock_name(Namespace::Global, "Global\\x").err(),
+        Some(SectionError::InvalidName)
+    );
+    // Un `Global\<nom>-w` pre-cree par un tiers n'a aucun effet sur le verrou.
+    let me = me();
+    let name = unique_name();
+    let hex_part = name.strip_prefix("Local\\MCV-v1-").unwrap();
+    let wide_name = wide(&format!("Global\\MCV-v1-{hex_part}-w"));
+    let squat = with_attributes("D:P", |attributes| {
+        // SAFETY: attributs valides, nom UTF-16 termine par NUL.
+        unsafe { CreateMutexW(Some(attributes), false, PCWSTR(wide_name.as_ptr())) }
+    })
+    .unwrap();
+    // La creation `Global\` peut etre refusee selon le jeton : seul compte
+    // le resultat du verrou.
+    // SAFETY: poignee rendue par `CreateMutexW` (si elle a reussi).
+    let _squat = squat.ok().map(|h| unsafe { OwnedHandle::new(h) });
+    assert!(WriterLock::acquire(Namespace::Local, &name, &me).is_ok());
+}
+
+#[test]
+fn opened_handle_has_neither_write_dac_nor_write_owner() {
+    use windows::Win32::Security::Authorization::SetSecurityInfo;
+    use windows::Win32::Security::OWNER_SECURITY_INFORMATION;
+    let _g = serial();
+    let me = me();
+    let name = unique_name();
+    let expected = expected_for_test(&me);
+    let _dll = create_in(
+        Namespace::Local,
+        &name,
+        &production_like_sddl(&me),
+        &expected,
+    )
+    .unwrap();
+    let app = open_in(Namespace::Local, &name, &expected).unwrap();
+    let owner = Sid::parse(&me).unwrap();
+    // SAFETY: poignee valide detenue par `app` ; SID valide et vivant.
+    let status = unsafe {
+        SetSecurityInfo(
+            app.raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(owner.psid()),
+            None,
+            None,
+            None,
+        )
+    };
+    assert_eq!(status.0, 5, "WRITE_OWNER ne doit pas etre accorde");
+    let dacl_status = {
+        use windows::Win32::Security::DACL_SECURITY_INFORMATION;
+        // SAFETY: poignee valide ; DACL absente (None) : on ne teste que le droit.
+        unsafe {
+            SetSecurityInfo(
+                app.raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+    };
+    assert_eq!(dacl_status.0, 5, "WRITE_DAC ne doit pas etre accorde");
+}
+
+#[test]
+fn a_real_object_with_another_owner_is_a_wrong_owner() {
+    let _g = serial();
+    let me = me();
+    let name = unique_name();
+    // Proprietaire "Administrators" : impossible sans jeton eleve (le noyau
+    // refuse un proprietaire hors du jeton) ; le test ne s'applique alors pas.
+    let descriptor = sddl("BA", &[(LS, SERVICE_MASK), (me.as_str(), USER_MASK)]);
+    let Ok((planted, _)) = create_raw(Namespace::Local, &name, &descriptor, section_len()) else {
+        return;
+    };
+    let result = open_in(Namespace::Local, &name, &expected_production_like(&me));
+    assert_eq!(result.err(), Some(SectionError::WrongOwner));
+    drop(planted);
 }
