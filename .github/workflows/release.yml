@@ -126,9 +126,7 @@ jobs:
           cd dist
           installer="MinecraftVTubing-Setup-${VERSION}.exe"
           actual="$(ls -A | LC_ALL=C sort)"
-          expected="$(printf '%s
-%s
-' "$installer" "SHA256SUMS.txt" | LC_ALL=C sort)"
+          expected="$(printf '%s\n' "$installer" SHA256SUMS.txt | LC_ALL=C sort)"
           if [ "$actual" != "$expected" ]; then
             echo "Unexpected artifact content:" >&2
             echo "$actual" >&2
