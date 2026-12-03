@@ -2,7 +2,7 @@
 
 Date : 2026-12-03
 Auteur : AzurHOSTS, rédigé avec Claude
-Statut : en attente d'approbation
+Statut : approuvé le 2026-12-03
 
 ## 1. Intention
 
@@ -125,7 +125,7 @@ webcam -> mcv-capture -> mcv-tracking -> Pose (filtrée)
 - Sortie 1280x720 à 30 fps par défaut (réglable : 640x360, 1920x1080 ; 15 / 30 / 60 fps).
 - Cadrage par défaut : plan buste. Les jambes sont rendues mais hors cadre la plupart du temps.
 - L'avatar se déplace et change de taille dans le cadre selon la position de l'utilisateur, avec des limites pour rester visible.
-- Effet miroir réglable.
+- Effet miroir réglable. Le miroir s'applique à l'aperçu ; la sortie destinée à la caméra virtuelle n'est pas inversée (un réglage dédié sera ajouté au jalon 3).
 
 ### 5.5 Caméra virtuelle (`mcv-vcam`, `mcv-ipc`)
 
@@ -188,7 +188,7 @@ Les modèles ONNX sont embarqués dans la release (téléchargés et vérifiés 
 
 ## 8. Dépôt et livraison
 
-- Dépôt GitHub public `minecraft-vtubing`, licence MIT. Compte ou organisation propriétaire : à confirmer par Dylan au moment de la création.
+- Dépôt GitHub public `minecraft-vtubing`, licence MIT. Dépôt : github.com/IzoukuSenpai/minecraft-vtubing.
 - README en anglais avec section française : présentation, capture d'écran, installation, crédits (AzurHOSTS pour le développement, Niam pour l'idée d'origine), mention Mojang.
 - `SECURITY.md`, `CONTRIBUTING.md`, modèles d'issues.
 - Installeur Windows (enregistre la DLL, crée le raccourci, désinstallation propre).
