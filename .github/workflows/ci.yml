@@ -22,9 +22,18 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p mcv-app --features smoke --all-targets -- -D warnings
+      - name: Fetch ONNX Runtime
+        shell: pwsh
+        run: ./.github/scripts/fetch-onnxruntime.ps1 -OutDir "$env:RUNNER_TEMP/ort"
       - run: cargo test --workspace
         env:
           MCV_PREVIEW_DIR: ${{ runner.temp }}/render-preview
+          MCV_ORT_DIR: ${{ runner.temp }}/ort
+      - name: Inference speed (release, 1 thread)
+        run: cargo test --release -p mcv-tracking estimator_speed -- --nocapture --test-threads=1
+        env:
+          MCV_ORT_DIR: ${{ runner.temp }}/ort
+          MCV_BENCH_RUNS: "200"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

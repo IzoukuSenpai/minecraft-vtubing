@@ -1,0 +1,13 @@
+# ONNX Runtime epingle (CPU, Windows x64). Source officielle : paquet NuGet Microsoft.ML.OnnxRuntime
+# (proprietaire "Microsoft", verifie) ; le depot GitHub microsoft/onnxruntime repond 404 depuis
+# les postes de dev au moment de l'epinglage, le zip GitHub n'a donc pas pu etre recupere.
+# Licence : MIT (LICENSE et ThirdPartyNotices.txt dans le paquet).
+# La DLL est signee Authenticode par Microsoft Corporation (verifie a l'epinglage).
+# Jamais committee dans git : recuperee et verifiee par la CI, installee a cote de l'exe.
+version=1.32.0
+url=https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.32.0/microsoft.ml.onnxruntime.1.32.0.nupkg
+package_sha256=a9150bc2992cbbb6722070da9910e1ffa989a8bfc67bdd5bb8e745ca755641db
+package_sha512_base64=fj2P9s5o2s5MvwwdDiCF4frwXUJed1gLh1wb0igCUnonbrvfoHMmAFtaj9atgYbBflcQtE3FQ6zGv/s75FQEsQ==
+dll_path_in_package=runtimes/win-x64/native/onnxruntime.dll
+dll_sha256=348c3d29d6995eee37e3451825eaddb7ea7400be3afda6ca2286b12bc775f042
+dll_size=20602168
