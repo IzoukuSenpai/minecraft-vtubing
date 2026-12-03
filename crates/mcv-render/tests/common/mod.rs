@@ -115,6 +115,9 @@ pub fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
     out
 }
 
+/// Origine UV, (largeur, hauteur, profondeur) et couleur de base d'une boite.
+type BodyBox = ((u32, u32), (u32, u32, u32), [u8; 3]);
+
 fn mix(c: [u8; 3], to: u8, t: f32) -> [u8; 3] {
     c.map(|v| (f32::from(v) + (f32::from(to) - f32::from(v)) * t).round() as u8)
 }
@@ -149,7 +152,7 @@ pub fn test_skin() -> Skin {
         }
     };
     // (origine UV, (largeur, hauteur, profondeur), couleur de base)
-    let parts: [((u32, u32), (u32, u32, u32), [u8; 3]); 6] = [
+    let parts: [BodyBox; 6] = [
         ((0, 0), (8, 8, 8), [230, 170, 90]),
         ((16, 16), (8, 12, 4), [60, 110, 220]),
         ((40, 16), (4, 12, 4), [60, 190, 90]),
