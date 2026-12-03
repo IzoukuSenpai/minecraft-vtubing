@@ -64,88 +64,29 @@ fn test_pose(seconds: f32) -> Pose {
     }
 }
 
-fn create_preview_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("mcv preview"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        // egui attend des textures non sRGB : la sortie du rendu (sRGB) est copiee
-        // octet pour octet dans cette texture, sans conversion.
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
-
-fn copy_info(texture: &wgpu::Texture) -> wgpu::TexelCopyTextureInfo<'_> {
-    wgpu::TexelCopyTextureInfo {
-        texture,
-        mip_level: 0,
-        origin: wgpu::Origin3d::ZERO,
-        aspect: wgpu::TextureAspect::All,
-    }
-}
-
-/// Texture affichee par egui : copie de la sortie du rendu.
+/// Identifiant egui de l'apercu : egui lit directement la vue `Rgba8Unorm` de la
+/// texture de sortie du rendu (memes octets, aucune conversion sRGB, aucune copie).
 struct PreviewTexture {
-    texture: wgpu::Texture,
     id: egui::TextureId,
-    size: (u32, u32),
 }
 
 impl PreviewTexture {
-    fn new(rs: &egui_wgpu::RenderState, size: (u32, u32)) -> Self {
-        let texture = create_preview_texture(&rs.device, size);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let id = rs.renderer.write().register_native_texture(
-            &rs.device,
-            &view,
-            wgpu::FilterMode::Linear,
-        );
-        PreviewTexture { texture, id, size }
+    fn new(rs: &egui_wgpu::RenderState, view: &wgpu::TextureView) -> Self {
+        let id =
+            rs.renderer
+                .write()
+                .register_native_texture(&rs.device, view, wgpu::FilterMode::Linear);
+        PreviewTexture { id }
     }
 
-    /// Nouvelle taille : nouvelle texture, enregistree sous le meme identifiant
-    /// egui (l'ancienne est liberee quand egui lache son groupe de liaison).
-    fn resize(&mut self, rs: &egui_wgpu::RenderState, size: (u32, u32)) {
-        if size == self.size {
-            return;
-        }
-        self.texture = create_preview_texture(&rs.device, size);
-        self.size = size;
-        let view = self
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+    /// Nouvelle vue (apres un redimensionnement) sous le meme identifiant egui.
+    fn update(&self, rs: &egui_wgpu::RenderState, view: &wgpu::TextureView) {
         rs.renderer.write().update_egui_texture_from_wgpu_texture(
             &rs.device,
-            &view,
+            view,
             wgpu::FilterMode::Linear,
             self.id,
         );
-    }
-
-    fn copy_from(&self, rs: &egui_wgpu::RenderState, source: &wgpu::Texture) {
-        let mut encoder = rs
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("mcv preview copy"),
-            });
-        encoder.copy_texture_to_texture(
-            copy_info(source),
-            copy_info(&self.texture),
-            wgpu::Extent3d {
-                width: self.size.0,
-                height: self.size.1,
-                depth_or_array_layers: 1,
-            },
-        );
-        rs.queue.submit(Some(encoder.finish()));
     }
 }
 
@@ -180,7 +121,7 @@ impl McvApp {
             settings.output_width,
             settings.output_height,
         );
-        let preview = PreviewTexture::new(&render_state, renderer.size());
+        let preview = PreviewTexture::new(&render_state, renderer.output_view_unorm());
         let now = Instant::now();
         #[cfg(feature = "smoke")]
         let smoke = {
@@ -211,7 +152,7 @@ impl McvApp {
         Ok(app)
     }
 
-    /// Rend une image dans la texture de sortie et la copie pour egui.
+    /// Rend une image dans la texture de sortie, que egui affiche directement.
     fn draw_preview(&mut self, now: Instant) {
         let rs = &self.render_state;
         let pose = if TEST_POSE_AVAILABLE && self.state.test_pose {
@@ -221,7 +162,6 @@ impl McvApp {
         };
         self.renderer
             .render(&rs.device, &rs.queue, &pose, self.state.settings.mirror);
-        self.preview.copy_from(rs, self.renderer.output_texture());
         self.fps.tick(now);
         self.state.preview_fps = self.fps.value();
         #[cfg(feature = "smoke")]
@@ -342,7 +282,7 @@ impl McvApp {
                 self.renderer
                     .resize(&self.render_state.device, width, height);
                 self.preview
-                    .resize(&self.render_state, self.renderer.size());
+                    .update(&self.render_state, self.renderer.output_view_unorm());
                 // Evite une image de texture non initialisee.
                 self.draw_preview(Instant::now());
             }

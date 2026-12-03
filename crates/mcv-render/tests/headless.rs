@@ -217,6 +217,18 @@ fn resize_to_zero_is_ignored() {
 }
 
 #[test]
+fn unorm_view_exists_after_resize() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = new_renderer(gpu, &solid_background(RED), &solid_skin(GREEN));
+    let _view: &wgpu::TextureView = r.output_view_unorm();
+    r.resize(&gpu.device, 160, 90);
+    let _view: &wgpu::TextureView = r.output_view_unorm();
+    // La texture reste utilisable et lisible apres le changement de taille.
+    let buf = render(gpu, &mut r, &Pose::NEUTRAL, false);
+    assert_eq!(buf.len(), 160 * 90 * 4);
+}
+
+#[test]
 fn resize_recreates_output() {
     let Some(gpu) = gpu() else { return };
     let mut r = new_renderer(gpu, &solid_background(RED), &solid_skin(GREEN));

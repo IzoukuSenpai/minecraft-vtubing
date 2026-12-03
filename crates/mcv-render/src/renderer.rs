@@ -74,6 +74,7 @@ pub struct Renderer {
     size: (u32, u32),
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
+    output_view_unorm: wgpu::TextureView,
     _depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
 
@@ -98,7 +99,8 @@ impl Renderer {
     /// Cree le rendu avec le decor par defaut et le skin de secours.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
         let size = clamp_size(device, width, height);
-        let (output, output_view, depth, depth_view) = create_targets(device, size);
+        let (output, output_view, output_view_unorm, depth, depth_view) =
+            create_targets(device, size);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mcv-render shader"),
@@ -275,6 +277,7 @@ impl Renderer {
             size,
             output,
             output_view,
+            output_view_unorm,
             _depth: depth,
             depth_view,
             bg_pipeline,
@@ -360,10 +363,12 @@ impl Renderer {
         if size == self.size {
             return;
         }
-        let (output, output_view, depth, depth_view) = create_targets(device, size);
+        let (output, output_view, output_view_unorm, depth, depth_view) =
+            create_targets(device, size);
         self.size = size;
         self.output = output;
         self.output_view = output_view;
+        self.output_view_unorm = output_view_unorm;
         self._depth = depth;
         self.depth_view = depth_view;
     }
@@ -470,6 +475,12 @@ impl Renderer {
         &self.output_view
     }
 
+    /// Vue `Rgba8Unorm` de la meme texture (octets sans conversion sRGB), pour
+    /// l'afficher telle quelle dans egui. Recreee par [`Renderer::resize`].
+    pub fn output_view_unorm(&self) -> &wgpu::TextureView {
+        &self.output_view_unorm
+    }
+
     /// Texture de sortie (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`).
     pub fn output_texture(&self) -> &wgpu::Texture {
         &self.output
@@ -481,16 +492,17 @@ fn clamp_size(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32) {
     (width.clamp(1, max), height.clamp(1, max))
 }
 
+/// Sortie, ses vues (sRGB puis Unorm), profondeur et sa vue.
+type Targets = (
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
+);
+
 /// Texture de sortie, tampon de profondeur et leurs vues.
-fn create_targets(
-    device: &wgpu::Device,
-    (width, height): (u32, u32),
-) -> (
-    wgpu::Texture,
-    wgpu::TextureView,
-    wgpu::Texture,
-    wgpu::TextureView,
-) {
+fn create_targets(device: &wgpu::Device, (width, height): (u32, u32)) -> Targets {
     let extent = wgpu::Extent3d {
         width,
         height,
@@ -506,7 +518,8 @@ fn create_targets(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
+        // Vue Unorm de la meme texture : l'apercu egui lit les octets tels quels.
+        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
     });
     let depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("mcv-render depth"),
@@ -519,8 +532,13 @@ fn create_targets(
         view_formats: &[],
     });
     let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+    let output_view_unorm = output.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("mcv-render output (unorm)"),
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        ..Default::default()
+    });
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
-    (output, output_view, depth, depth_view)
+    (output, output_view, output_view_unorm, depth, depth_view)
 }
 
 fn texture_descriptor(
