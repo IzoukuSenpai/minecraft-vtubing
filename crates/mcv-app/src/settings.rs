@@ -117,8 +117,49 @@ impl Settings {
         } else {
             DEFAULT_USERNAME.to_string()
         };
+        for path in [&mut self.skin_file, &mut self.background] {
+            if path.as_deref().is_some_and(|p| !is_safe_local_path(p)) {
+                *path = None;
+            }
+        }
         self
     }
+}
+
+const RESERVED_DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+
+fn is_reserved_device_name(component: &std::ffi::OsStr) -> bool {
+    let text = component.to_string_lossy();
+    let stem = text.split('.').next().unwrap_or("");
+    let stem = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+    };
+    RESERVED_DEVICE_NAMES.contains(&stem.as_str()) || numbered("COM") || numbered("LPT")
+}
+
+/// Vrai pour un chemin local absolu sur un lecteur (`C:\...`). Aucun acces disque.
+/// Refuse UNC, chemins verbatim, peripheriques, chemins relatifs, `..`, noms
+/// reserves de Windows et flux alternatifs (`:`).
+pub fn is_safe_local_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let text = path.to_string_lossy();
+    if text.starts_with("//") || text.starts_with(r"\\") || !path.is_absolute() {
+        return false;
+    }
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {}
+        _ => return false,
+    }
+    components.all(|c| match c {
+        Component::RootDir => true,
+        Component::Normal(name) => {
+            !is_reserved_device_name(name) && !name.to_string_lossy().contains(':')
+        }
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -279,6 +320,59 @@ mod tests {
         }
         .sanitized();
         assert_eq!(s.skin_username, "Notch");
+    }
+
+    #[test]
+    fn safe_path_accepts_plain_drive_paths() {
+        for p in [
+            r"C:\Users\a\skin.png",
+            r"D:\x.png",
+            r"C:\Mon Dossier\a b.png",
+        ] {
+            assert!(is_safe_local_path(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn safe_path_refuses_network_device_and_relative_paths() {
+        for p in [
+            r"\\server\share\a.png",
+            "//server/share/a.png",
+            r"\\?\C:\a.png",
+            r"\\?\UNC\server\share\a.png",
+            r"\\.\pipe\x",
+            r"\\.\COM1",
+            r"C:\dir\..\a.png",
+            "a.png",
+            r".\a.png",
+            "C:a.png",
+            r"C:\dir\NUL",
+            r"C:\dir\con.png",
+            r"C:\COM1\a.png",
+            r"C:\dir\lpt9 .txt",
+            r"C:\dir\a.png:stream",
+            "",
+        ] {
+            assert!(!is_safe_local_path(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn sanitized_drops_unsafe_paths() {
+        let s = Settings {
+            skin_file: Some(PathBuf::from(r"\\server\share\a.png")),
+            background: Some(PathBuf::from(r"\\.\pipe\x")),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!((s.skin_file, s.background), (None, None));
+        let ok = Settings {
+            skin_file: Some(PathBuf::from(r"C:\a.png")),
+            background: Some(PathBuf::from(r"D:\b.png")),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert!(ok.skin_file.is_some() && ok.background.is_some());
     }
 
     #[test]

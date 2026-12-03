@@ -1,7 +1,7 @@
 //! Resolution du skin a afficher : fichier local, cache, reseau, puis skin par defaut.
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
-use crate::settings::Settings;
+use crate::settings::{is_safe_local_path, Settings};
 use mcv_skin::{
     decode_skin_png, fallback_skin, fetch_by_username, validate_username, HttpGet, Skin, SkinCache,
     SkinError, UreqClient, MAX_SKIN_BYTES,
@@ -31,7 +31,9 @@ pub struct ResolvedSkin {
 /// lire : seuls les fichiers ordinaires de `max_bytes` octets au plus sont acceptes.
 pub(crate) fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SkinError> {
     let io_err = |e: std::io::Error| SkinError::Io(e.to_string());
-    let meta = std::fs::metadata(path).map_err(io_err)?;
+    // Ouverture d'abord, puis controle sur le handle : pas d'ecart entre test et usage.
+    let file = File::open(path).map_err(io_err)?;
+    let meta = file.metadata().map_err(io_err)?;
     if !meta.is_file() {
         return Err(SkinError::Io("not a regular file".to_string()));
     }
@@ -40,9 +42,7 @@ pub(crate) fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>
     }
     // Le fichier a pu grossir depuis le test ci-dessus : la lecture est bornee aussi.
     let mut buf = Vec::new();
-    File::open(path)
-        .map_err(io_err)?
-        .take(max_bytes as u64 + 1)
+    file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(io_err)?;
     if buf.len() > max_bytes {
@@ -52,6 +52,10 @@ pub(crate) fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>
 }
 
 fn load_skin_file(path: &Path) -> Result<Skin, &'static str> {
+    // Avant tout acces disque : refuse UNC (fuite NTLM), peripheriques et tubes.
+    if !is_safe_local_path(path) {
+        return Err("Fichier de skin invalide");
+    }
     let bytes = read_file_limited(path, MAX_SKIN_BYTES).map_err(|e| match e {
         SkinError::TooLarge => "Fichier de skin trop volumineux",
         _ => "Fichier de skin illisible",
@@ -155,29 +159,42 @@ pub fn spawn_resolve(settings: Settings, ctx: egui::Context) -> Receiver<Resolve
                 SkinCache::new(SkinCache::default_dir().unwrap_or_else(|| {
                     std::env::temp_dir().join("MinecraftVTubing").join("skins")
                 }));
-            let first = resolve_skin(&settings, &http, &cache);
-            let cached = (first.source == SkinSource::Cache)
-                .then(|| (first.skin.clone(), first.warning.clone()));
-            if tx.send(first).is_err() {
-                return;
-            }
-            ctx.request_repaint();
-            let Some((current, warning)) = cached else {
-                return;
-            };
-            let name = settings.skin_username.as_str();
-            if let Some(skin) = refresh_from_network(&http, &cache, name, &current) {
-                let update = ResolvedSkin {
-                    skin,
-                    source: SkinSource::Network,
-                    warning,
-                };
-                if tx.send(update).is_ok() {
+            run_resolve(&settings, &http, &cache, &mut |resolved| {
+                let sent = tx.send(resolved).is_ok();
+                if sent {
                     ctx.request_repaint();
                 }
-            }
+                sent
+            });
         });
     rx
+}
+
+/// Corps du thread, sans reseau ni canal en dur. `send` renvoie `false` quand le
+/// recepteur a disparu : plus aucun appel reseau n'est alors fait.
+fn run_resolve(
+    settings: &Settings,
+    http: &dyn HttpGet,
+    cache: &SkinCache,
+    send: &mut dyn FnMut(ResolvedSkin) -> bool,
+) {
+    let first = resolve_skin(settings, http, cache);
+    let cached =
+        (first.source == SkinSource::Cache).then(|| (first.skin.clone(), first.warning.clone()));
+    if !send(first) {
+        return;
+    }
+    let Some((current, warning)) = cached else {
+        return;
+    };
+    let name = settings.skin_username.as_str();
+    if let Some(skin) = refresh_from_network(http, cache, name, &current) {
+        send(ResolvedSkin {
+            skin,
+            source: SkinSource::Network,
+            warning,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -442,7 +459,90 @@ mod tests {
         let http = mojang_serving(png.clone());
         let cached = cache.load("Izouku").unwrap();
         assert_eq!(refresh_from_network(&http, &cache, "Izouku", &cached), None);
-        assert_eq!(http.calls().len(), 3);
+        assert_eq!(cache.load("Izouku"), Some(cached));
+    }
+
+    #[test]
+    fn unsafe_skin_file_is_refused_without_io_and_falls_through() {
+        let (_dir, cache) = temp_cache();
+        let cached = skin_png([5, 6, 7, 255]);
+        cache.store("Izouku", &cached, SkinModel::Classic).unwrap();
+        let http = FakeHttp::default();
+        for path in [r"\\server\share\a.png", r"\\.\pipe\x", r"\\.\COM1", "a.png"] {
+            let settings = Settings {
+                skin_file: Some(std::path::PathBuf::from(path)),
+                ..Settings::default()
+            };
+            let r = resolve_skin(&settings, &http, &cache);
+            assert_eq!(r.source, SkinSource::Cache, "{path}");
+            assert_eq!(r.warning.as_deref(), Some("Fichier de skin invalide"));
+        }
+        assert!(http.calls().is_empty());
+        // Sans cache ni reseau : skin par defaut, avec l'avertissement du fichier.
+        let (_dir2, empty) = temp_cache();
+        let settings = Settings {
+            skin_file: Some(std::path::PathBuf::from(r"\\server\share\a.png")),
+            ..Settings::default()
+        };
+        let r = resolve_skin(&settings, &FakeHttp::default(), &empty);
+        assert_eq!(r.source, SkinSource::Fallback);
+        assert!(r.warning.unwrap().starts_with("Fichier de skin invalide"));
+    }
+
+    fn collect_run(
+        settings: &Settings,
+        http: &FakeHttp,
+        cache: &SkinCache,
+    ) -> Vec<(SkinSource, Skin)> {
+        let mut out = Vec::new();
+        run_resolve(settings, http, cache, &mut |r| {
+            out.push((r.source, r.skin));
+            true
+        });
+        out
+    }
+
+    #[test]
+    fn run_resolve_sends_one_message_when_source_is_network() {
+        let (_dir, cache) = temp_cache();
+        let http = mojang_serving(skin_png([11, 22, 33, 255]));
+        let out = collect_run(&Settings::default(), &http, &cache);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, SkinSource::Network);
+    }
+
+    #[test]
+    fn run_resolve_sends_refresh_only_after_cache_hit() {
+        let (_dir, cache) = temp_cache();
+        let old = skin_png([5, 6, 7, 255]);
+        let new = skin_png([100, 110, 120, 255]);
+        cache.store("Izouku", &old, SkinModel::Classic).unwrap();
+        // Skin different : deux messages (cache puis reseau).
+        let out = collect_run(&Settings::default(), &mojang_serving(new.clone()), &cache);
+        let sources: Vec<_> = out.iter().map(|(s, _)| *s).collect();
+        assert_eq!(sources, vec![SkinSource::Cache, SkinSource::Network]);
+        assert_eq!(out[0].1, decoded(&old));
+        assert_eq!(out[1].1, decoded(&new));
+        // Skin identique : un seul message.
+        let out = collect_run(&Settings::default(), &mojang_serving(new), &cache);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, SkinSource::Cache);
+    }
+
+    #[test]
+    fn run_resolve_stops_when_receiver_is_gone() {
+        let (_dir, cache) = temp_cache();
+        cache
+            .store("Izouku", &skin_png([5, 6, 7, 255]), SkinModel::Classic)
+            .unwrap();
+        let http = mojang_serving(skin_png([100, 110, 120, 255]));
+        let mut calls = 0;
+        run_resolve(&Settings::default(), &http, &cache, &mut |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
+        assert!(http.calls().is_empty());
     }
 
     #[test]
