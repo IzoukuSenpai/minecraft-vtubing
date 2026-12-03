@@ -168,10 +168,10 @@ fn pose_x_moves_avatar() {
 fn pose_y_moves_avatar_up() {
     let Some(gpu) = gpu() else { return };
     let mut r = red_green_renderer(gpu);
+    // Haut du bras droit (colonne 110, hors de la tete) : rangee du premier pixel d'avatar.
     let centroid = |buf: &[u8]| {
-        let pixels = avatar_pixels(buf, W, H);
-        assert!(!pixels.is_empty());
-        pixels.iter().map(|&(_, y)| y as f32).sum::<f32>() / pixels.len() as f32
+        let top = (0..H).find(|&y| !near(px(buf, W, 110, y), RED, 8));
+        top.expect("avatar absent de la colonne") as f32
     };
     let neutral = centroid(&render(gpu, &mut r, &Pose::NEUTRAL, false));
     let up = Pose {
