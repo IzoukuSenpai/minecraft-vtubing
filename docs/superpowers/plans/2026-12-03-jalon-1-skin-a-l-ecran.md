@@ -653,3 +653,47 @@ Ajouter au README une capture d'écran de la fenêtre (avec le skin neutre gén�
 
 `git commit -m "feat(app): fenetre, apercu du skin et reglages" -m "Developped by AzurHOSTS.com and powered by AzurWare.fr."` puis `git push`.
 Expected: CI verte sur `main`.
+
+---
+
+### Task 8: Installeur simple publié sur GitHub Releases
+
+Ajoutée à la demande de Dylan pendant l'exécution ("créer sur GitHub un installeur simple").
+
+**Files:**
+- Create: `installer/minecraft-vtubing.iss`, `.github/workflows/release.yml`
+- Modify: `README.md` (section installation)
+
+**Interfaces:**
+- Consumes: `target\release\minecraft-vtubing.exe` (Task 7).
+- Produces: à chaque tag `v*`, une release GitHub avec `MinecraftVTubing-Setup-<version>.exe` et `SHA256SUMS.txt`.
+
+- [ ] **Step 1: Script Inno Setup (`installer/minecraft-vtubing.iss`)**
+
+- `AppName=Minecraft VTubing`, `AppPublisher=AzurHOSTS`, `AppPublisherURL=https://azurhosts.com`, `AppVersion` passé en ligne de commande (`/DAppVersion=...`), `AppId` = un GUID fixe généré une fois.
+- Installation par utilisateur, sans droits admin : `PrivilegesRequired=lowest`, `DefaultDirName={autopf}\Minecraft VTubing`. (Le jalon 3 passera en admin pour enregistrer la DLL de caméra virtuelle.)
+- `MinVersion=10.0.22000` (Windows 11), `ArchitecturesAllowed=x64compatible`, `ArchitecturesInstallIn64BitMode=x64compatible`.
+- Fichiers : l'exe et `LICENSE`. Raccourci menu Démarrer, raccourci bureau en option décochée, case "Lancer Minecraft VTubing" en fin d'installation.
+- Langues : français et anglais. Compression `lzma2`, `SolidCompression=yes`.
+- Désinstallation : supprime les fichiers installés ; ne touche pas à `%APPDATA%\MinecraftVTubing` ni `%LOCALAPPDATA%\MinecraftVTubing`.
+- `OutputBaseFilename=MinecraftVTubing-Setup-{#AppVersion}`.
+
+- [ ] **Step 2: Workflow de release (`.github/workflows/release.yml`)**
+
+- Déclencheur : `push` sur les tags `v*.*.*` uniquement. `permissions: contents: write` sur le seul job de publication, `contents: read` ailleurs.
+- `windows-latest` : checkout, toolchain stable, `cargo test --workspace`, `cargo build --release --locked`, vérification que la version du tag égale la version de `mcv-app` dans `Cargo.toml` (échec sinon), compilation de l'installeur avec `iscc` (Inno Setup est préinstallé sur les runners `windows-latest` ; sinon `choco install innosetup -y`), génération de `SHA256SUMS.txt` (`Get-FileHash`), publication avec `gh release create "$tag" --generate-notes` et les deux fichiers.
+- Actions tierces épinglées par SHA. Aucun secret autre que `GITHUB_TOKEN`. Le nom du tag n'est jamais interpolé directement dans un script : il passe par une variable d'environnement.
+
+- [ ] **Step 3: README**
+
+Section "Installation" (anglais + français) : lien vers la page Releases, vérification du SHA-256, avertissement SmartScreen (binaire non signé : "Informations complémentaires" puis "Exécuter quand même"), Windows 11 requis.
+
+- [ ] **Step 4: Vérifier en local si Inno Setup est disponible**
+
+Run: `iscc /DAppVersion=0.1.0 installer\minecraft-vtubing.iss`
+Expected: `MinecraftVTubing-Setup-0.1.0.exe` produit. Si `iscc` est absent en local, le noter et s'appuyer sur le workflow.
+
+- [ ] **Step 5: Commit, tag et release**
+
+`git commit -m "feat(installer): installeur Inno Setup et workflow de release" -m "Developped by AzurHOSTS.com and powered by AzurWare.fr."`, `git push`, puis `git tag v0.1.0; git push origin v0.1.0`.
+Expected: le workflow "release" passe ; la page Releases contient l'installeur et `SHA256SUMS.txt` ; les notes de release créditent AzurHOSTS.
