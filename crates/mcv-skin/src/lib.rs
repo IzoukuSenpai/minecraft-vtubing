@@ -3,10 +3,14 @@
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 #![forbid(unsafe_code)]
 
+mod cache;
 mod decode;
+mod mojang;
 mod username;
 
+pub use cache::SkinCache;
 pub use decode::{decode_skin_png, fallback_skin};
+pub use mojang::{fetch_by_username, HttpGet, UreqClient};
 pub use username::validate_username;
 
 /// Largeur et hauteur d'un skin normalise (64x64).
