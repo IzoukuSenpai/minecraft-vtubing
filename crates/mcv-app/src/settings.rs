@@ -16,6 +16,9 @@ const DEFAULT_RESOLUTION: (u32, u32) = (1280, 720);
 const DEFAULT_FPS: u32 = 30;
 const ALLOWED_RESOLUTIONS: [(u32, u32); 3] = [(640, 360), (1280, 720), (1920, 1080)];
 const ALLOWED_FPS: [u32; 3] = [15, 30, 60];
+/// Nombre maximal de webcams listees par la capture : au-dela, l'indice est ramene a 0.
+pub const MAX_CAMERA_INDEX: u32 = 15;
+pub const DEFAULT_SMOOTHING: f32 = 0.5;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -31,6 +34,13 @@ pub struct Settings {
     pub output_height: u32,
     pub fps: u32,
     pub language: Language,
+    /// Suivi du corps par la webcam (la webcam n'est ouverte que si vrai).
+    pub tracking_enabled: bool,
+    pub camera_index: u32,
+    /// 0.0 (reactif) a 1.0 (tres lisse).
+    pub smoothing: f32,
+    pub track_head: bool,
+    pub track_arms: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -50,6 +60,11 @@ impl Default for Settings {
             output_height: DEFAULT_RESOLUTION.1,
             fps: DEFAULT_FPS,
             language: Language::Fr,
+            tracking_enabled: true,
+            camera_index: 0,
+            smoothing: DEFAULT_SMOOTHING,
+            track_head: true,
+            track_arms: true,
         }
     }
 }
@@ -117,6 +132,14 @@ impl Settings {
         } else {
             DEFAULT_USERNAME.to_string()
         };
+        self.smoothing = if self.smoothing.is_finite() {
+            self.smoothing.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_SMOOTHING
+        };
+        if self.camera_index > MAX_CAMERA_INDEX {
+            self.camera_index = 0;
+        }
         for path in [&mut self.skin_file, &mut self.background] {
             if path.as_deref().is_some_and(|p| !is_safe_local_path(p)) {
                 *path = None;
@@ -197,6 +220,49 @@ mod tests {
         assert_eq!((s.output_width, s.output_height), (1280, 720));
         assert_eq!(s.fps, 30);
         assert_eq!(s.language, Language::Fr);
+        assert!(s.tracking_enabled);
+        assert_eq!(s.camera_index, 0);
+        assert_eq!(s.smoothing, 0.5);
+        assert!(s.track_head && s.track_arms);
+    }
+
+    #[test]
+    fn settings_tracking_fields_are_sanitized() {
+        let clean = |s: Settings| s.sanitized();
+        let at = |smoothing: f32| {
+            clean(Settings {
+                smoothing,
+                ..Settings::default()
+            })
+            .smoothing
+        };
+        assert_eq!(at(7.0), 1.0);
+        assert_eq!(at(-3.0), 0.0);
+        assert_eq!(at(f32::NAN), 0.5);
+        assert_eq!(at(f32::INFINITY), 0.5);
+        assert_eq!(at(0.25), 0.25);
+        let cam = |camera_index: u32| {
+            clean(Settings {
+                camera_index,
+                ..Settings::default()
+            })
+            .camera_index
+        };
+        assert_eq!(cam(3), 3);
+        assert_eq!(cam(4_000_000_000), 0);
+        // Un fichier de reglages hostile est assaini au chargement.
+        let (_dir, path) = settings_file(
+            b"smoothing = nan
+camera_index = 99999
+",
+        );
+        let s = Settings::load(&path);
+        assert_eq!((s.smoothing, s.camera_index), (0.5, 0));
+        let (_dir, path) = settings_file(
+            b"smoothing = 7.0
+",
+        );
+        assert_eq!(Settings::load(&path).smoothing, 1.0);
     }
 
     #[test]
@@ -213,6 +279,11 @@ mod tests {
             output_height: 1080,
             fps: 60,
             language: Language::En,
+            tracking_enabled: false,
+            camera_index: 2,
+            smoothing: 0.8,
+            track_head: false,
+            track_arms: false,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

@@ -10,6 +10,7 @@ mod settings;
 mod skin_loader;
 #[cfg(feature = "smoke")]
 mod smoke;
+mod tracker;
 mod ui;
 
 use app::McvApp;

@@ -23,8 +23,10 @@ eframe = { version = "0.38", default-features = false, features = ["wgpu_no_defa
 egui = { version = "0.38", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
 mcv-avatar = { version = "0.1.0", path = "../mcv-avatar" }
+mcv-capture = { version = "0.1.0", path = "../mcv-capture" }
 mcv-render = { version = "0.1.0", path = "../mcv-render" }
 mcv-skin = { version = "0.1.0", path = "../mcv-skin" }
+mcv-tracking = { version = "0.1.0", path = "../mcv-tracking" }
 rfd = { version = "0.18.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"

@@ -4,9 +4,10 @@
 use crate::i18n::{t, Key};
 use crate::settings::{is_safe_local_path, Settings};
 use crate::skin_loader::{read_file_limited, spawn_load_file, spawn_resolve, SkinMessage};
-use crate::ui::{AppState, FpsMeter, FrameLimiter, SkinRequest, UiAction, TEST_POSE_AVAILABLE};
+use crate::tracker::{TrackerConfig, TrackerHandle, TrackerSnapshot};
+use crate::ui::{AppState, FpsMeter, FrameLimiter, SkinRequest, UiAction};
 use eframe::egui_wgpu::{self, wgpu};
-use mcv_avatar::{ArmPose, Pose};
+use mcv_capture::CameraInfo;
 use mcv_render::{decode_background, default_background, Background, RenderError, Renderer};
 use mcv_skin::SkinError;
 use std::path::{Path, PathBuf};
@@ -50,19 +51,36 @@ fn spawn_background_load(path: PathBuf, ctx: egui::Context) -> Receiver<Backgrou
     rx
 }
 
-/// Pose qui oscille, pour verifier les articulations sans suivi du visage.
-fn test_pose(seconds: f32) -> Pose {
-    let wave = (seconds * 2.0).sin();
-    Pose {
-        head_yaw: 0.5 * wave,
-        right_arm: ArmPose {
-            pitch: -1.6,
-            roll: 0.0,
-            twist: 0.0,
-            elbow: 1.0 + 0.4 * wave,
-        },
-        ..Pose::NEUTRAL
+/// Reglages de suivi transmis au thread.
+fn tracker_config(settings: &Settings) -> TrackerConfig {
+    TrackerConfig {
+        camera_index: settings.camera_index,
+        smoothing: settings.smoothing,
+        track_head: settings.track_head,
+        track_arms: settings.track_arms,
     }
+}
+
+/// Dossier de l'exe : seul endroit d'ou `onnxruntime.dll` est chargee. Vide (donc refuse
+/// par le chargeur, qui exige un chemin absolu) si l'exe est introuvable.
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// Liste les webcams dans un thread : l'enumeration Media Foundation peut etre lente.
+fn spawn_camera_list(ctx: egui::Context) -> Receiver<Vec<CameraInfo>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("camera-list".to_string())
+        .spawn(move || {
+            let cameras = mcv_capture::list_cameras().unwrap_or_default();
+            let _ = tx.send(cameras);
+            ctx.request_repaint();
+        });
+    rx
 }
 
 /// Identifiant egui de l'apercu : egui lit directement la vue `Rgba8Unorm` de la
@@ -98,10 +116,14 @@ pub struct McvApp {
     preview: PreviewTexture,
     skin_rx: Option<Receiver<SkinMessage>>,
     background_rx: Option<Receiver<BackgroundMessage>>,
+    camera_rx: Option<Receiver<Vec<CameraInfo>>>,
+    tracker: Option<TrackerHandle>,
+    tracker_config: Option<TrackerConfig>,
+    snapshot: TrackerSnapshot,
+    dll_dir: PathBuf,
     settings_path: Option<PathBuf>,
     limiter: FrameLimiter,
     fps: FpsMeter,
-    started: Instant,
     #[cfg(feature = "smoke")]
     smoke: Option<crate::smoke::Smoke>,
 }
@@ -136,14 +158,27 @@ impl McvApp {
             preview,
             skin_rx: None,
             background_rx: None,
+            camera_rx: None,
+            tracker: None,
+            tracker_config: None,
+            snapshot: TrackerSnapshot::off(),
+            dll_dir: exe_dir(),
             settings_path,
             limiter: FrameLimiter::default(),
             fps: FpsMeter::new(now),
-            started: now,
             #[cfg(feature = "smoke")]
             smoke,
         };
         app.draw_preview(now);
+
+        // Pas de webcam sur la CI : le test de fumee n'enumere rien.
+        #[cfg(feature = "smoke")]
+        let list_cameras = app.smoke.is_none();
+        #[cfg(not(feature = "smoke"))]
+        let list_cameras = true;
+        if list_cameras {
+            app.camera_rx = Some(spawn_camera_list(cc.egui_ctx.clone()));
+        }
 
         let request = app.state.startup_skin_request();
         app.start_skin_load(request, &cc.egui_ctx);
@@ -156,11 +191,8 @@ impl McvApp {
     /// Rend une image dans la texture de sortie, que egui affiche directement.
     fn draw_preview(&mut self, now: Instant) {
         let rs = &self.render_state;
-        let pose = if TEST_POSE_AVAILABLE && self.state.test_pose {
-            test_pose(self.started.elapsed().as_secs_f32())
-        } else {
-            Pose::NEUTRAL
-        };
+        // Pose::NEUTRAL quand le suivi est coupe (le snapshot "off" la porte).
+        let pose = self.snapshot.pose;
         // Jamais de miroir dans la texture : elle alimentera aussi la camera
         // virtuelle. Le reglage ne s'applique qu'a l'affichage de l'apercu.
         self.renderer.render(&rs.device, &rs.queue, &pose, false);
@@ -274,6 +306,57 @@ impl McvApp {
         }
     }
 
+    fn poll_cameras(&mut self) {
+        if let Some(rx) = &self.camera_rx {
+            match rx.try_recv() {
+                Ok(cameras) => {
+                    self.state.set_cameras(cameras);
+                    self.camera_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.camera_rx = None,
+            }
+        }
+    }
+
+    /// Demarre ou arrete le suivi selon le reglage, transmet les reglages au thread et
+    /// recupere la derniere pose. La webcam est liberee des que le suivi est desactive.
+    fn sync_tracker(&mut self, ctx: &egui::Context) {
+        let config = tracker_config(&self.state.settings);
+        if self.state.settings.tracking_enabled {
+            if self.tracker.is_none() {
+                self.tracker = Some(self.spawn_tracker(config, ctx));
+                self.tracker_config = Some(config);
+            }
+        } else if let Some(tracker) = self.tracker.take() {
+            // Arret sans attendre la fin de la lecture en cours de la webcam.
+            tracker.stop_in_background();
+            self.tracker_config = None;
+        }
+        match &self.tracker {
+            Some(tracker) => {
+                if self.tracker_config != Some(config) {
+                    tracker.set_config(config);
+                    self.tracker_config = Some(config);
+                }
+                self.snapshot = tracker.snapshot();
+            }
+            None => self.snapshot = TrackerSnapshot::off(),
+        }
+        self.state
+            .set_tracker(self.snapshot.status, self.snapshot.keypoints);
+    }
+
+    fn spawn_tracker(&self, config: TrackerConfig, ctx: &egui::Context) -> TrackerHandle {
+        #[cfg(feature = "smoke")]
+        {
+            if self.smoke.is_some() {
+                return TrackerHandle::spawn_smoke(config, self.dll_dir.clone(), ctx.clone());
+            }
+        }
+        TrackerHandle::spawn(config, self.dll_dir.clone(), ctx.clone())
+    }
+
     fn handle(&mut self, action: UiAction, ctx: &egui::Context) {
         let lang = self.state.language();
         match action {
@@ -302,6 +385,14 @@ impl McvApp {
                     .set_background(&rs.device, &rs.queue, &default_background());
                 self.background_rx = None;
                 self.state.background_reset();
+            }
+            UiAction::RefreshCameras => {
+                self.camera_rx = Some(spawn_camera_list(ctx.clone()));
+            }
+            UiAction::Recenter => {
+                if let Some(tracker) = &self.tracker {
+                    tracker.recenter();
+                }
             }
             UiAction::ResizeOutput { width, height } => {
                 self.renderer
@@ -354,6 +445,8 @@ impl eframe::App for McvApp {
         let now = Instant::now();
         self.poll_skin();
         self.poll_background();
+        self.poll_cameras();
+        self.sync_tracker(&ctx);
         self.render_if_due(&ctx, now);
 
         let preview = Some(self.preview.id);
@@ -365,12 +458,19 @@ impl eframe::App for McvApp {
         #[cfg(feature = "smoke")]
         {
             if let Some(smoke) = self.smoke.as_mut() {
-                smoke.step(&ctx, self.state.skin_summary(), self.state.preview_fps);
+                smoke.step(
+                    &ctx,
+                    self.state.skin_summary(),
+                    self.state.preview_fps,
+                    &self.snapshot,
+                );
             }
         }
     }
 
     fn on_exit(&mut self) {
+        // Libere la webcam avant de quitter (attente bornee a 2 s).
+        drop(self.tracker.take());
         if let Some(settings) = self.state.save_flush() {
             self.write_settings(&settings);
         }
@@ -419,13 +519,5 @@ mod tests {
             .unwrap_err(),
             Key::BgPathRefused
         );
-    }
-
-    #[test]
-    fn test_pose_stays_in_the_pose_limits() {
-        for step in 0..100 {
-            let pose = test_pose(step as f32 * 0.1);
-            assert_eq!(pose, pose.clamped());
-        }
     }
 }

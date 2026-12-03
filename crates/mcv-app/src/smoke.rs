@@ -4,6 +4,8 @@
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 use crate::skin_loader::SkinSource;
+use crate::tracker::{TrackerSnapshot, TrackerStatus};
+use mcv_avatar::ArmPose;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,11 +66,12 @@ impl Smoke {
         ctx: &egui::Context,
         skin: (Option<SkinSource>, Option<String>),
         fps: f32,
+        tracker: &TrackerSnapshot,
     ) {
         let elapsed = self.start.elapsed();
         let outcome = self.result.lock().ok().and_then(|mut r| r.take());
         if let Some(outcome) = outcome {
-            self.write_report(&skin, fps, &outcome);
+            self.write_report(&skin, fps, tracker, &outcome);
             if outcome.is_ok() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
@@ -78,7 +81,8 @@ impl Smoke {
         }
         if !self.requested {
             let skin_ready = skin.0.is_some();
-            let enough = self.frames >= FRAMES_BEFORE_SCREENSHOT && skin_ready;
+            let enough =
+                self.frames >= FRAMES_BEFORE_SCREENSHOT && skin_ready && tracker_settled(tracker);
             if enough || elapsed >= SCREENSHOT_AFTER {
                 self.requested = true;
                 let path = self.dir.join("window.png");
@@ -93,7 +97,12 @@ impl Smoke {
                 });
             }
         } else if elapsed >= GIVE_UP_AFTER {
-            self.write_report(&skin, fps, &Err("screenshot timed out".to_string()));
+            self.write_report(
+                &skin,
+                fps,
+                tracker,
+                &Err("screenshot timed out".to_string()),
+            );
             std::process::exit(1);
         }
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -103,6 +112,7 @@ impl Smoke {
         &self,
         skin: &(Option<SkinSource>, Option<String>),
         fps: f32,
+        tracker: &TrackerSnapshot,
         outcome: &Result<(), String>,
     ) {
         let source = skin
@@ -113,11 +123,35 @@ impl Smoke {
             Ok(()) => "ok".to_string(),
             Err(e) => format!("error: {e}"),
         };
+        let (capture_fps, tracking_fps, inference_ms) = match tracker.status {
+            TrackerStatus::Running {
+                fps,
+                capture_fps,
+                inference_ms,
+                ..
+            } => (capture_fps, fps, inference_ms),
+            _ => (0.0, 0.0, 0.0),
+        };
+        let arm = tracker.pose.right_arm;
         let text = format!(
-            "adapter: {}\nskin_source: {source}\nskin_warning: {warning}\npreview_fps: {fps:.1}\nframes: {}\nscreenshot: {screenshot}\n",
-            self.adapter, self.frames
+            "adapter: {}\nskin_source: {source}\nskin_warning: {warning}\npreview_fps: {fps:.1}\nframes: {}\ntracker_status: {}\ninference_ms: {inference_ms:.2}\ncapture_fps: {capture_fps:.1}\ntracking_fps: {tracking_fps:.1}\nright_arm_pitch: {:.3}\nright_arm_neutral: {}\nscreenshot: {screenshot}\n",
+            self.adapter,
+            self.frames,
+            tracker.status.name(),
+            arm.pitch,
+            arm == ArmPose::NEUTRAL,
         );
         let _ = std::fs::write(self.dir.join("smoke.txt"), text);
+    }
+}
+
+/// Le suivi a fini de demarrer : en marche avec un bras non neutre (la chaine complete a
+/// converge), ou dans un etat d'echec definitif (la capture montre alors cet etat).
+fn tracker_settled(tracker: &TrackerSnapshot) -> bool {
+    match tracker.status {
+        TrackerStatus::Starting => false,
+        TrackerStatus::Running { .. } => tracker.pose.right_arm != ArmPose::NEUTRAL,
+        _ => true,
     }
 }
 

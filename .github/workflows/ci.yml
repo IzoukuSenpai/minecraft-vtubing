@@ -44,11 +44,23 @@ jobs:
       # Seul endroit ou la CI contacte Mojang (telechargement du skin par defaut).
       - name: Build smoke binary
         run: cargo build -p mcv-app --features smoke
+      # La vraie onnxruntime.dll (verifiee par SHA-256 a l'etape precedente) a cote de l'exe.
+      - name: Copy ONNX Runtime next to the smoke binary
+        shell: pwsh
+        run: Copy-Item "$env:RUNNER_TEMP/ort/onnxruntime.dll" "target/debug/onnxruntime.dll"
       - name: Smoke run (window screenshot)
         timeout-minutes: 3
         run: cargo run -p mcv-app --features smoke
         env:
           MCV_SMOKE_DIR: ${{ runner.temp }}/smoke-window
+      - name: Smoke report must show the tracking chain running
+        shell: pwsh
+        run: |
+          $report = Get-Content "$env:RUNNER_TEMP/smoke-window/smoke.txt" -Raw
+          Write-Host $report
+          if ($report -notmatch 'tracker_status: Running' -or $report -notmatch 'right_arm_neutral: false') {
+            throw 'the tracking chain did not run in smoke mode'
+          }
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

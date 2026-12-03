@@ -6,8 +6,11 @@
 use crate::i18n::{t, warning_text, Key};
 use crate::settings::{is_safe_local_path, Language, Settings};
 use crate::skin_loader::{ResolvedSkin, SkinSource};
+use crate::tracker::{debug_skeleton, TrackerStatus};
 use egui::{Color32, Rect};
+use mcv_capture::CameraInfo;
 use mcv_skin::validate_username;
+use mcv_tracking::Keypoints;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -17,8 +20,8 @@ pub const PANEL_WIDTH: f32 = 300.0;
 pub const ASPECT_16_9: f32 = 16.0 / 9.0;
 /// Au plus une ecriture des reglages par ce delai.
 pub const SAVE_INTERVAL: Duration = Duration::from_secs(1);
-/// Le bouton "Pose de test" n'existe qu'en build debug ou avec la feature `smoke`.
-pub const TEST_POSE_AVAILABLE: bool = cfg!(any(debug_assertions, feature = "smoke"));
+/// Taille du cadre de la vue debug.
+const DEBUG_VIEW_SIZE: egui::Vec2 = egui::vec2(200.0, 150.0);
 
 /// Resolutions de sortie proposees : (libelle, largeur, hauteur).
 pub const RESOLUTIONS: [(&str, u32, u32); 3] = [
@@ -43,7 +46,13 @@ pub enum UiAction {
     PickSkinFile,
     PickBackground,
     DefaultBackground,
-    ResizeOutput { width: u32, height: u32 },
+    ResizeOutput {
+        width: u32,
+        height: u32,
+    },
+    /// Relancer la liste des webcams (hors du thread d'interface).
+    RefreshCameras,
+    Recenter,
 }
 
 /// Coordonnees UV de l'apercu. Le miroir ne concerne que l'apercu : la texture
@@ -183,8 +192,11 @@ impl FpsMeter {
 /// Etat de l'interface : reglages, saisie, messages d'etat.
 pub struct AppState {
     pub settings: Settings,
-    pub test_pose: bool,
     pub preview_fps: f32,
+    tracker_status: TrackerStatus,
+    tracker_keypoints: Option<Keypoints>,
+    cameras: Vec<CameraInfo>,
+    debug_view: bool,
     username_input: String,
     skin_source: Option<SkinSource>,
     skin_warning: Option<String>,
@@ -200,8 +212,11 @@ impl AppState {
         AppState {
             username_input: settings.skin_username.clone(),
             settings,
-            test_pose: false,
             preview_fps: 0.0,
+            tracker_status: TrackerStatus::Off,
+            tracker_keypoints: None,
+            cameras: Vec::new(),
+            debug_view: false,
             skin_source: None,
             skin_warning: None,
             skin_message: None,
@@ -342,6 +357,27 @@ impl AppState {
         (self.skin_source, self.skin_warning.clone())
     }
 
+    // ---- Suivi ------------------------------------------------------------
+
+    /// Etat du suivi, copie par l'application a chaque image (jamais une image de webcam :
+    /// seulement l'etat et les 17 points).
+    pub fn set_tracker(&mut self, status: TrackerStatus, keypoints: Option<Keypoints>) {
+        self.tracker_status = status;
+        self.tracker_keypoints = keypoints;
+    }
+
+    pub fn set_cameras(&mut self, cameras: Vec<CameraInfo>) {
+        self.cameras = cameras;
+    }
+
+    /// Images traitees par seconde par le suivi (0 hors fonctionnement).
+    pub fn tracking_fps(&self) -> f32 {
+        match self.tracker_status {
+            TrackerStatus::Running { fps, .. } => fps,
+            _ => 0.0,
+        }
+    }
+
     // ---- Decor ------------------------------------------------------------
 
     /// Image de decor choisie : refusee (message d'etat, aucune lecture) si le
@@ -424,9 +460,11 @@ impl AppState {
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!(
-                    "{} {:.0} fps",
+                    "{} {:.0} fps - {} {:.0} fps",
                     t(lang, Key::PreviewFpsPrefix),
-                    self.preview_fps
+                    self.preview_fps,
+                    t(lang, Key::TrackingFpsPrefix),
+                    self.tracking_fps()
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(t(lang, Key::VirtualCameraSoon));
@@ -466,6 +504,112 @@ impl AppState {
         actions
     }
 
+    fn tracking_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+        let lang = self.language();
+        ui.heading(t(lang, Key::TrackingHeader));
+        if ui
+            .checkbox(
+                &mut self.settings.tracking_enabled,
+                t(lang, Key::TrackingEnable),
+            )
+            .changed()
+        {
+            self.save.mark_dirty();
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(t(lang, Key::CameraLabel));
+            let current = self.settings.camera_index;
+            let selected = self
+                .cameras
+                .iter()
+                .find(|c| c.index == current)
+                .map_or_else(
+                    || {
+                        if self.cameras.is_empty() {
+                            t(lang, Key::StatusNoCamera).to_string()
+                        } else {
+                            format!("{} {current}", t(lang, Key::CameraName))
+                        }
+                    },
+                    |c| c.name.clone(),
+                );
+            egui::ComboBox::from_id_salt("camera")
+                .selected_text(selected)
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for camera in &self.cameras {
+                        let is_current = camera.index == current;
+                        if ui.selectable_label(is_current, &camera.name).clicked() && !is_current {
+                            self.settings.camera_index = camera.index;
+                            self.save.mark_dirty();
+                        }
+                    }
+                });
+            if ui.button(t(lang, Key::RefreshCameras)).clicked() {
+                actions.push(UiAction::RefreshCameras);
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.settings.track_head, t(lang, Key::TrackHead))
+                .changed()
+            {
+                self.save.mark_dirty();
+            }
+            if ui
+                .checkbox(&mut self.settings.track_arms, t(lang, Key::TrackArms))
+                .changed()
+            {
+                self.save.mark_dirty();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(t(lang, Key::Smoothing));
+            if ui
+                .add(egui::Slider::new(&mut self.settings.smoothing, 0.0..=1.0).fixed_decimals(2))
+                .changed()
+            {
+                self.save.mark_dirty();
+            }
+        });
+        if ui.button(t(lang, Key::Recenter)).clicked() {
+            actions.push(UiAction::Recenter);
+        }
+        ui.label(tracker_status_text(lang, &self.tracker_status));
+        ui.checkbox(&mut self.debug_view, t(lang, Key::DebugView));
+        if self.debug_view {
+            self.debug_view_ui(ui);
+        }
+    }
+
+    /// Cadre uni avec les points et segments du squelette. Jamais l'image de la webcam.
+    fn debug_view_ui(&self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(DEBUG_VIEW_SIZE, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, Color32::from_gray(28));
+        let Some(keypoints) = &self.tracker_keypoints else {
+            return;
+        };
+        let mirror = self.settings.mirror;
+        let to_screen = |(x, y): (f32, f32)| {
+            let x = if mirror { 1.0 - x } else { x };
+            egui::pos2(
+                rect.left() + x.clamp(0.0, 1.0) * rect.width(),
+                rect.top() + y.clamp(0.0, 1.0) * rect.height(),
+            )
+        };
+        let skeleton = debug_skeleton(keypoints);
+        let stroke = egui::Stroke::new(2.0, Color32::from_rgb(90, 170, 255));
+        for (a, b) in skeleton.segments {
+            painter.line_segment([to_screen(a), to_screen(b)], stroke);
+        }
+        for point in skeleton.points {
+            painter.circle_filled(to_screen(point), 3.0, Color32::from_rgb(255, 210, 80));
+        }
+    }
+
     fn settings_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         let lang = self.language();
 
@@ -502,6 +646,9 @@ impl AppState {
         if !status.is_empty() {
             ui.label(status);
         }
+
+        ui.separator();
+        self.tracking_ui(ui, actions);
 
         ui.separator();
         ui.heading(t(lang, Key::BackgroundHeader));
@@ -564,9 +711,6 @@ impl AppState {
         {
             self.save.mark_dirty();
         }
-        if TEST_POSE_AVAILABLE {
-            ui.toggle_value(&mut self.test_pose, t(lang, Key::TestPose));
-        }
 
         ui.separator();
         ui.heading(t(lang, Key::LanguageHeader));
@@ -600,6 +744,34 @@ impl AppState {
             Key::AboutLicense,
         ] {
             ui.label(egui::RichText::new(t(lang, key)).small());
+        }
+    }
+}
+
+/// Texte (une ou deux lignes) de l'etat du suivi.
+pub fn tracker_status_text(lang: Language, status: &TrackerStatus) -> String {
+    match *status {
+        TrackerStatus::Off => t(lang, Key::StatusOff).to_string(),
+        TrackerStatus::Starting => t(lang, Key::StatusStarting).to_string(),
+        TrackerStatus::NoCamera => t(lang, Key::StatusNoCamera).to_string(),
+        TrackerStatus::CameraUnavailable => t(lang, Key::StatusCameraUnavailable).to_string(),
+        TrackerStatus::RuntimeUnavailable => t(lang, Key::StatusRuntimeUnavailable).to_string(),
+        TrackerStatus::Running {
+            fps,
+            capture_fps,
+            inference_ms,
+            confidence,
+        } => {
+            let unit = t(lang, Key::StatusFpsUnit);
+            format!(
+                "{} : {} {fps:.0} {unit}, {} {capture_fps:.0} {unit}\n{} {inference_ms:.1} ms, {} {:.0} %",
+                t(lang, Key::StatusRunning),
+                t(lang, Key::StatusTracking),
+                t(lang, Key::StatusCapture),
+                t(lang, Key::StatusInference),
+                t(lang, Key::StatusConfidence),
+                confidence.clamp(0.0, 1.0) * 100.0,
+            )
         }
     }
 }
@@ -665,6 +837,97 @@ mod tests {
             assert!(actions.is_empty());
             assert!(!state.skin_status().is_empty());
         }
+    }
+
+    #[test]
+    fn panel_runs_headless_with_tracking_states() {
+        let statuses = [
+            TrackerStatus::Off,
+            TrackerStatus::Starting,
+            TrackerStatus::Running {
+                fps: 29.7,
+                capture_fps: 30.0,
+                inference_ms: 11.2,
+                confidence: 0.83,
+            },
+            TrackerStatus::NoCamera,
+            TrackerStatus::CameraUnavailable,
+            TrackerStatus::RuntimeUnavailable,
+        ];
+        for language in [Language::Fr, Language::En] {
+            for status in statuses {
+                for debug in [false, true] {
+                    let mut state = AppState::new(Settings {
+                        language,
+                        ..Settings::default()
+                    });
+                    state.debug_view = debug;
+                    state.set_cameras(vec![CameraInfo {
+                        index: 0,
+                        name: "Webcam de test".to_string(),
+                    }]);
+                    let keypoints = matches!(status, TrackerStatus::Running { .. }).then(|| {
+                        let p = mcv_tracking::Keypoint {
+                            x: 0.5,
+                            y: 0.5,
+                            score: 0.9,
+                        };
+                        Keypoints {
+                            points: [p; mcv_tracking::KP_COUNT],
+                            aspect: 1.333,
+                        }
+                    });
+                    state.set_tracker(status, keypoints);
+                    let actions = run_frames(&mut state, 3);
+                    assert!(actions.is_empty());
+                    assert!(!tracker_status_text(language, &status).trim().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tracker_status_text_shows_the_real_numbers() {
+        let text = tracker_status_text(
+            Language::Fr,
+            &TrackerStatus::Running {
+                fps: 29.7,
+                capture_fps: 30.2,
+                inference_ms: 11.24,
+                confidence: 0.83,
+            },
+        );
+        assert!(text.contains("30 i/s"), "{text}");
+        assert!(text.contains("11.2 ms"), "{text}");
+        assert!(text.contains("83 %"), "{text}");
+        assert_eq!(
+            tracker_status_text(Language::Fr, &TrackerStatus::NoCamera),
+            "Aucune webcam détectée"
+        );
+        assert_eq!(
+            tracker_status_text(Language::Fr, &TrackerStatus::CameraUnavailable),
+            "Webcam indisponible"
+        );
+        assert_eq!(
+            tracker_status_text(Language::Fr, &TrackerStatus::RuntimeUnavailable),
+            "Moteur de suivi indisponible"
+        );
+    }
+
+    #[test]
+    fn tracking_fps_is_zero_unless_running() {
+        let mut state = AppState::new(Settings::default());
+        assert_eq!(state.tracking_fps(), 0.0);
+        state.set_tracker(
+            TrackerStatus::Running {
+                fps: 28.0,
+                capture_fps: 30.0,
+                inference_ms: 10.0,
+                confidence: 1.0,
+            },
+            None,
+        );
+        assert_eq!(state.tracking_fps(), 28.0);
     }
 
     #[test]
