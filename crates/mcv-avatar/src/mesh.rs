@@ -37,9 +37,233 @@ pub fn build_mesh(model: SkinModel) -> Mesh {
     build_mesh_inner(model, true)
 }
 
-fn build_mesh_inner(_model: SkinModel, _include_overlay: bool) -> Mesh {
-    // Stub (RED).
-    Mesh::default()
+/// Une boite du joueur : position au repos, dimensions UV et pivot logique.
+struct BoxSpec {
+    part: Part,
+    /// Coins min et max de la boite au repos.
+    min: [f32; 3],
+    max: [f32; 3],
+    /// Origine UV de la couche de base et de la seconde couche.
+    uv_base: (f32, f32),
+    uv_overlay: (f32, f32),
+    /// Dimensions UV (largeur, hauteur, profondeur) de la boite complete du skin.
+    dims: (f32, f32, f32),
+    /// Decalage vertical (en pixels) et hauteur de la tranche UV pour les cotes.
+    side_v: (f32, f32),
+    /// Gonflement de la seconde couche.
+    inflate: f32,
+}
+
+fn boxes(model: SkinModel) -> Vec<BoxSpec> {
+    let aw: f32 = match model {
+        SkinModel::Classic => 4.0,
+        SkinModel::Slim => 3.0,
+    };
+    type Uv = (f32, f32);
+    let arm =
+        |part: Part, x0: f32, x1: f32, y0: f32, y1: f32, base: Uv, overlay: Uv, offset: f32| {
+            BoxSpec {
+                part,
+                min: [x0, y0, -2.0],
+                max: [x1, y1, 2.0],
+                uv_base: base,
+                uv_overlay: overlay,
+                dims: (aw, 12.0, 4.0),
+                side_v: (offset, 6.0),
+                inflate: 0.25,
+            }
+        };
+    let simple = |part: Part,
+                  min: [f32; 3],
+                  max: [f32; 3],
+                  base: Uv,
+                  overlay: Uv,
+                  dims: (f32, f32, f32),
+                  inflate: f32| BoxSpec {
+        part,
+        min,
+        max,
+        uv_base: base,
+        uv_overlay: overlay,
+        dims,
+        side_v: (0.0, dims.1),
+        inflate,
+    };
+    let r = (-4.0 - aw, -4.0);
+    let l = (4.0, 4.0 + aw);
+    vec![
+        simple(
+            Part::Head,
+            [-4.0, 24.0, -4.0],
+            [4.0, 32.0, 4.0],
+            (0.0, 0.0),
+            (32.0, 0.0),
+            (8.0, 8.0, 8.0),
+            0.5,
+        ),
+        simple(
+            Part::Torso,
+            [-4.0, 12.0, -2.0],
+            [4.0, 24.0, 2.0],
+            (16.0, 16.0),
+            (16.0, 32.0),
+            (8.0, 12.0, 4.0),
+            0.25,
+        ),
+        arm(
+            Part::RightArmUpper,
+            r.0,
+            r.1,
+            18.0,
+            24.0,
+            (40.0, 16.0),
+            (40.0, 32.0),
+            0.0,
+        ),
+        arm(
+            Part::RightArmLower,
+            r.0,
+            r.1,
+            12.0,
+            18.0,
+            (40.0, 16.0),
+            (40.0, 32.0),
+            6.0,
+        ),
+        arm(
+            Part::LeftArmUpper,
+            l.0,
+            l.1,
+            18.0,
+            24.0,
+            (32.0, 48.0),
+            (48.0, 48.0),
+            0.0,
+        ),
+        arm(
+            Part::LeftArmLower,
+            l.0,
+            l.1,
+            12.0,
+            18.0,
+            (32.0, 48.0),
+            (48.0, 48.0),
+            6.0,
+        ),
+        simple(
+            Part::RightLeg,
+            [-4.0, 0.0, -2.0],
+            [0.0, 12.0, 2.0],
+            (0.0, 16.0),
+            (0.0, 32.0),
+            (4.0, 12.0, 4.0),
+            0.25,
+        ),
+        simple(
+            Part::LeftLeg,
+            [0.0, 0.0, -2.0],
+            [4.0, 12.0, 2.0],
+            (16.0, 48.0),
+            (0.0, 48.0),
+            (4.0, 12.0, 4.0),
+            0.25,
+        ),
+    ]
+}
+
+/// Rectangle UV en pixels : (u0, v0, largeur, hauteur).
+type Rect = (f32, f32, f32, f32);
+
+/// Ajoute une boite (4 sommets et 6 indices par face), triangles CCW vus de l'exterieur.
+fn push_box(mesh: &mut Mesh, spec: &BoxSpec, uv_origin: (f32, f32), inflate: f32) {
+    let (u, v) = uv_origin;
+    let (w, _h, d) = spec.dims;
+    let (off, sh) = spec.side_v;
+    let [x0, y0, z0] = spec.min.map(|c| c - inflate);
+    let [x1, y1, z1] = spec.max.map(|c| c + inflate);
+    let side_v = v + d + off;
+    let top: Rect = (u + d, v, w, d);
+    let bottom: Rect = (u + d + w, v, w, d);
+    let right: Rect = (u, side_v, d, sh);
+    let front: Rect = (u + d, side_v, w, sh);
+    let left: Rect = (u + d + w, side_v, d, sh);
+    let back: Rect = (u + 2.0 * d + w, side_v, w, sh);
+
+    // Pour chaque face : normale, 4 coins (bas-gauche, bas-droit, haut-droit,
+    // haut-gauche vus de l'exterieur) et rectangle UV. Les UV vont du coin
+    // bas-gauche (u0, v1) au coin haut-droit (u1, v0) de l'image.
+    let faces: [([f32; 3], [[f32; 3]; 4], Rect); 6] = [
+        // +Z (face avant, non miroir)
+        (
+            [0.0, 0.0, 1.0],
+            [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+            front,
+        ),
+        // -Z (dos)
+        (
+            [0.0, 0.0, -1.0],
+            [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+            back,
+        ),
+        // -X (cote droit du personnage)
+        (
+            [-1.0, 0.0, 0.0],
+            [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+            right,
+        ),
+        // +X (cote gauche du personnage)
+        (
+            [1.0, 0.0, 0.0],
+            [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+            left,
+        ),
+        // +Y (dessus) : bord bas de l'image = avant
+        (
+            [0.0, 1.0, 0.0],
+            [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]],
+            top,
+        ),
+        // -Y (dessous) : bord haut de l'image = avant
+        (
+            [0.0, -1.0, 0.0],
+            [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]],
+            bottom,
+        ),
+    ];
+
+    for (normal, corners, (ru, rv, rw, rh)) in faces {
+        let base = mesh.vertices.len() as u32;
+        let (u0, u1) = (ru / ATLAS, (ru + rw) / ATLAS);
+        let (v0, v1) = (rv / ATLAS, (rv + rh) / ATLAS);
+        let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
+        for (pos, uv) in corners.into_iter().zip(uvs) {
+            mesh.vertices.push(Vertex {
+                pos,
+                uv,
+                part: spec.part as u32,
+                normal,
+            });
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Taille de l'atlas du skin (pixels).
+const ATLAS: f32 = 64.0;
+
+fn build_mesh_inner(model: SkinModel, include_overlay: bool) -> Mesh {
+    let mut mesh = Mesh::default();
+    let specs = boxes(model);
+    for spec in &specs {
+        push_box(&mut mesh, spec, spec.uv_base, 0.0);
+    }
+    if include_overlay {
+        for spec in &specs {
+            push_box(&mut mesh, spec, spec.uv_overlay, spec.inflate);
+        }
+    }
+    mesh
 }
 
 #[cfg(test)]

@@ -1,21 +1,66 @@
 //! Squelette : une matrice par partie du corps.
 
-use crate::mesh::PART_COUNT;
-use crate::pose::Pose;
-use glam::Mat4;
+use crate::mesh::{Part, PART_COUNT};
+use crate::pose::{ArmPose, Pose};
+use glam::{Mat4, Vec3};
 
 /// Matrices de transformation par partie (indexees par `Part as usize`).
 pub fn part_transforms(pose: &Pose) -> [Mat4; PART_COUNT] {
-    let _ = pose;
-    [Mat4::IDENTITY; PART_COUNT]
+    let p = pose.clamped();
+
+    // Buste : pivote autour de (0, 12, 0).
+    let torso = about(
+        Vec3::new(0.0, 12.0, 0.0),
+        Mat4::from_rotation_z(p.torso_roll) * Mat4::from_rotation_y(p.torso_yaw),
+    );
+    // Tete : yaw positif vers +X, pitch positif regarde vers le haut.
+    let head = torso
+        * about(
+            Vec3::new(0.0, 24.0, 0.0),
+            Mat4::from_rotation_y(p.head_yaw)
+                * Mat4::from_rotation_x(-p.head_pitch)
+                * Mat4::from_rotation_z(p.head_roll),
+        );
+
+    let (ru, rl) = arm(&torso, Vec3::new(-5.0, 22.0, 0.0), p.right_arm, -1.0);
+    let (lu, ll) = arm(&torso, Vec3::new(5.0, 22.0, 0.0), p.left_arm, 1.0);
+
+    let mut out = [Mat4::IDENTITY; PART_COUNT];
+    out[Part::Head as usize] = head;
+    out[Part::Torso as usize] = torso;
+    out[Part::RightArmUpper as usize] = ru;
+    out[Part::RightArmLower as usize] = rl;
+    out[Part::LeftArmUpper as usize] = lu;
+    out[Part::LeftArmLower as usize] = ll;
+    // Jambes fixes : identite.
+    out
 }
+
+/// Applique `rotation` autour du point `pivot`.
+fn about(pivot: Vec3, rotation: Mat4) -> Mat4 {
+    Mat4::from_translation(pivot) * rotation * Mat4::from_translation(-pivot)
+}
+
+/// Haut du bras et avant-bras. `side` : -1 pour le bras droit (x negatif), +1 pour le gauche.
+fn arm(torso: &Mat4, shoulder: Vec3, a: ArmPose, side: f32) -> (Mat4, Mat4) {
+    // pitch < 0 leve le bras vers l'avant (+Z); roll > 0 l'ecarte du corps.
+    let upper = *torso
+        * about(
+            shoulder,
+            Mat4::from_rotation_z(side * a.roll) * Mat4::from_rotation_x(a.pitch),
+        );
+    // Le coude est a y = 18; elbow > 0 plie l'avant-bras vers l'avant (+Z).
+    let elbow = Vec3::new(shoulder.x, ELBOW_Y, 0.0);
+    let lower = upper * about(elbow, Mat4::from_rotation_x(-a.elbow));
+    (upper, lower)
+}
+
+/// Hauteur du pivot du coude.
+const ELBOW_Y: f32 = 18.0;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::Part;
-    use crate::pose::ArmPose;
-    use glam::Vec3;
 
     const EPS: f32 = 1e-5;
 

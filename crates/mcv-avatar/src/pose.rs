@@ -15,10 +15,12 @@ impl ArmPose {
         elbow: 0.0,
     };
 
-    #[allow(dead_code)]
     fn clamped(self) -> ArmPose {
-        // Stub (RED) : ne borne rien.
-        self
+        ArmPose {
+            pitch: limit(self.pitch, -3.2, 1.0, 0.0),
+            roll: limit(self.roll, -0.2, 2.8, 0.0),
+            elbow: limit(self.elbow, 0.0, 2.4, 0.0),
+        }
     }
 }
 
@@ -68,8 +70,31 @@ impl Pose {
 
     /// Borne tous les champs; les valeurs non finies deviennent la valeur neutre.
     pub fn clamped(self) -> Pose {
-        // Stub (RED) : ne borne rien.
-        self
+        Pose {
+            head_yaw: limit(self.head_yaw, -1.2, 1.2, 0.0),
+            head_pitch: limit(self.head_pitch, -0.9, 0.9, 0.0),
+            head_roll: limit(self.head_roll, -0.6, 0.6, 0.0),
+            torso_yaw: limit(self.torso_yaw, -0.6, 0.6, 0.0),
+            torso_roll: limit(self.torso_roll, -0.4, 0.4, 0.0),
+            right_arm: self.right_arm.clamped(),
+            left_arm: self.left_arm.clamped(),
+            mouth_open: limit(self.mouth_open, 0.0, 1.0, 0.0),
+            eye_left: limit(self.eye_left, 0.0, 1.0, 1.0),
+            eye_right: limit(self.eye_right, 0.0, 1.0, 1.0),
+            x: limit(self.x, -1.0, 1.0, 0.0),
+            y: limit(self.y, -1.0, 1.0, 0.0),
+            scale: limit(self.scale, 0.5, 2.0, 1.0),
+            confidence: limit(self.confidence, 0.0, 1.0, 0.0),
+        }
+    }
+}
+
+/// Borne `v` dans `lo..=hi`; une valeur non finie est remplacee par `neutral`.
+fn limit(v: f32, lo: f32, hi: f32, neutral: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        neutral
     }
 }
 
