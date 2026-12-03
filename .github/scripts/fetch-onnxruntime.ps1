@@ -28,7 +28,7 @@ try {
     $sha512 = [System.Security.Cryptography.SHA512]::Create()
     $stream = [System.IO.File]::OpenRead($pkg)
     try { $got512 = [Convert]::ToBase64String($sha512.ComputeHash($stream)) } finally { $stream.Dispose(); $sha512.Dispose() }
-    if ($got512 -ne $lock.package_sha512_base64) { throw "package SHA-512 mismatch: $got512" }
+    if ($got512 -cne $lock.package_sha512_base64) { throw "package SHA-512 mismatch: $got512" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($pkg)
     try {

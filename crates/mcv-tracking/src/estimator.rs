@@ -1,4 +1,10 @@
-//! Estimateur de pose : MoveNet sur ONNX Runtime, CPU, 2 threads intra-op au maximum (AzurHOSTS).
+//! Estimateur de pose : MoveNet sur ONNX Runtime, CPU, 2 threads intra-op, 1 inter-op (AzurHOSTS).
+//!
+//! Decision (controleur, ecart au plan "1 intra-op" valide) : 2 threads intra-op, jamais plus.
+//! Base mesuree : sur le PC de dev (charge 55-63 %), 2 threads donnent environ 25-30 % de latence
+//! en moins que 1 (`estimator_tuning_ab`), et la CI (runner Windows) passe de 10,85 ms a 6,89 ms
+//! par image. Cout CPU : voir la sortie `INFERENCE_MS` de `estimator_speed_is_reported`
+//! (`cpu_upper_ms` = temps mur x threads, borne haute ; `pct_core_30hz` = part d'un coeur a 30 Hz).
 //! L'image est empruntee le temps de l'appel, jamais conservee, jamais ecrite.
 
 use std::path::Path;
@@ -37,8 +43,8 @@ pub(crate) struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Tuning {
-            // Mesure (voir estimator_tuning_ab) : 2 threads ~25-30 % plus rapide que 1 ; l'attente
-            // active et le niveau d'optimisation ne changent rien de significatif.
+            // Decision : 2 threads (voir le doc du module). L'attente active et le niveau
+            // d'optimisation ne changent rien de significatif.
             intra_threads: 2,
             spinning: false,
             level: GraphOptimizationLevel::Level3,
@@ -280,7 +286,17 @@ mod tests {
     #[test]
     fn estimator_speed_is_reported() {
         let Some(dir) = ort_dir() else { return };
-        let mut est = PoseEstimator::new(&dir).expect("estimator");
+        // MCV_BENCH_THREADS : nombre de threads intra-op (defaut : celui de la production).
+        let threads = std::env::var("MCV_BENCH_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(Tuning::default().intra_threads)
+            .clamp(1, 2);
+        let tuning = Tuning {
+            intra_threads: threads,
+            ..Tuning::default()
+        };
+        let mut est = PoseEstimator::with_tuning(&dir, tuning).expect("estimator");
         let data: Vec<u8> = (0..640 * 480 * 3).map(|i| ((i * 7) % 253) as u8).collect();
         let frame = RgbFrame::new(&data, 640, 480).unwrap();
         for _ in 0..5 {
@@ -302,9 +318,12 @@ mod tests {
         let p95 = ms[((ms.len() * 95).div_ceil(100))
             .saturating_sub(1)
             .min(ms.len() - 1)];
+        // std ne donne pas le temps CPU du process sans unsafe : borne haute = temps mur x threads.
+        let cpu_upper = mean * threads as f64;
         println!(
-            "INFERENCE_MS runs={runs} mean={mean:.2} p95={p95:.2} min={:.2}",
-            ms[0]
+            "INFERENCE_MS threads={threads} runs={runs} mean={mean:.2} p95={p95:.2} min={:.2}              cpu_upper_ms={cpu_upper:.2} pct_core_30hz<={:.1}",
+            ms[0],
+            cpu_upper * 30.0 / 10.0
         );
     }
 

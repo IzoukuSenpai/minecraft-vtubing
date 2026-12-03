@@ -161,6 +161,10 @@ impl Preprocessor {
         let x_hi = ((lb.off_x + frame.width as f32 * lb.scale).floor() as usize).min(size);
         let y_lo = lb.off_y.ceil() as usize;
         let y_hi = ((lb.off_y + frame.height as f32 * lb.scale).floor() as usize).min(size);
+        if x_lo >= x_hi || y_lo >= y_hi {
+            // Image plus fine qu'un pixel du carre : rien a ecrire, le carre reste noir.
+            return Ok(lb);
+        }
         // Virgule fixe (poids sur 8 bits par axe, 16 bits au total) : pas de conversion flottante
         // par pixel, et des tranches de lignes plutot que des indices absolus.
         for (dy, out_row) in self
@@ -333,5 +337,84 @@ mod tests {
         assert!(parse_output(&[1, 1, 17, 3], &bad, &lb).is_err());
         bad[7] = f32::INFINITY;
         assert!(parse_output(&[1, 1, 17, 3], &bad, &lb).is_err());
+    }
+
+    /// Reference bilinear en f32, ecrite sans virgule fixe, sur la meme geometrie de letterbox.
+    fn reference(data: &[u8], w: u32, h: u32, size: u32) -> Vec<u8> {
+        let lb = Letterbox::new(w, h, size);
+        let mut out = vec![0u8; (size * size * 3) as usize];
+        let x_lo = lb.off_x.ceil() as u32;
+        let x_hi = ((lb.off_x + w as f32 * lb.scale).floor() as u32).min(size);
+        let y_lo = lb.off_y.ceil() as u32;
+        let y_hi = ((lb.off_y + h as f32 * lb.scale).floor() as u32).min(size);
+        let src = |d: u32, off: f32, len: u32| {
+            ((d as f32 + 0.5 - off) / lb.scale - 0.5).clamp(0.0, (len - 1) as f32)
+        };
+        for dy in y_lo..y_hi {
+            let sy = src(dy, lb.off_y, h);
+            let (y0, fy) = (sy.floor() as u32, sy - sy.floor());
+            let y1 = (y0 + 1).min(h - 1);
+            for dx in x_lo..x_hi {
+                let sx = src(dx, lb.off_x, w);
+                let (x0, fx) = (sx.floor() as u32, sx - sx.floor());
+                let x1 = (x0 + 1).min(w - 1);
+                for c in 0..3u32 {
+                    let at = |x: u32, y: u32| f32::from(data[((y * w + x) * 3 + c) as usize]);
+                    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                    let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                    out[((dy * size + dx) * 3 + c) as usize] =
+                        (top * (1.0 - fy) + bottom * fy + 0.5) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn preprocess_matches_float_reference_on_gradients() {
+        for &(w, h, size) in &[
+            (640u32, 480u32, 192u32),
+            (61, 37, 192),
+            (37, 61, 192),
+            (61, 37, 31),
+        ] {
+            // Trois rampes differentes : un echange de canaux ou de poids est visible.
+            let mut data = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    data.push((x * 255 / (w - 1)) as u8);
+                    data.push((y * 255 / (h - 1)) as u8);
+                    data.push((255 - (x + y) * 255 / (w + h - 2)) as u8);
+                }
+            }
+            let mut p = Preprocessor::new(size);
+            p.run(&RgbFrame::new(&data, w, h).unwrap()).unwrap();
+            let expected = reference(&data, w, h, size);
+            let worst = p
+                .rgb
+                .iter()
+                .zip(&expected)
+                .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
+                .max()
+                .unwrap();
+            assert!(worst <= 2, "{w}x{h} -> {size}: max diff {worst}");
+        }
+    }
+
+    #[test]
+    fn preprocess_handles_degenerate_shapes_without_panic() {
+        for &(w, h, size) in &[
+            (8192u32, 1u32, 192u32),
+            (1, 8192, 192),
+            (1, 1, 192),
+            (8192, 1, 31),
+            (1, 8192, 31),
+            (3, 2, 7),
+        ] {
+            let data = vec![77u8; (w * h * 3) as usize];
+            let mut p = Preprocessor::new(size);
+            p.run(&RgbFrame::new(&data, w, h).unwrap()).unwrap();
+            assert_eq!(p.rgb.len(), (size * size * 3) as usize);
+        }
     }
 }
