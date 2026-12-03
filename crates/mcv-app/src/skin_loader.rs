@@ -1,0 +1,341 @@
+//! Resolution du skin a afficher : fichier local, cache, reseau, puis skin par defaut.
+//!
+//! Developped by AzurHOSTS.com and powered by AzurWare.fr.
+use crate::settings::Settings;
+#[allow(unused_imports)]
+use mcv_skin::{
+    decode_skin_png, fallback_skin, HttpGet, Skin, SkinCache, SkinError, MAX_SKIN_BYTES,
+};
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkinSource {
+    File,
+    Network,
+    Cache,
+    Fallback,
+}
+
+#[derive(Debug)]
+pub struct ResolvedSkin {
+    pub skin: Skin,
+    pub source: SkinSource,
+    pub warning: Option<String>,
+}
+
+pub(crate) fn read_file_limited(_path: &Path, _max_bytes: usize) -> Result<Vec<u8>, SkinError> {
+    Err(SkinError::NotPng)
+}
+
+pub(crate) fn refresh_from_network(
+    _http: &dyn HttpGet,
+    _cache: &SkinCache,
+    _name: &str,
+    _current: &Skin,
+) -> Option<Skin> {
+    None
+}
+
+pub fn resolve_skin(_settings: &Settings, _http: &dyn HttpGet, _cache: &SkinCache) -> ResolvedSkin {
+    ResolvedSkin {
+        skin: fallback_skin(),
+        source: SkinSource::Fallback,
+        warning: None,
+    }
+}
+
+pub fn spawn_resolve(_settings: Settings, _ctx: egui::Context) -> Receiver<ResolvedSkin> {
+    std::sync::mpsc::channel().1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use mcv_skin::SkinModel;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io::Cursor;
+
+    const UUID: &str = "0123456789abcdef0123456789abcdef";
+    const HASH: &str = "abcdef0123456789";
+    const PROFILE_URL: &str = "https://api.mojang.com/users/profiles/minecraft/Izouku";
+    const SESSION_URL: &str =
+        "https://sessionserver.mojang.com/session/minecraft/profile/0123456789abcdef0123456789abcdef";
+    const TEXTURE_URL: &str = "https://textures.minecraft.net/texture/abcdef0123456789";
+
+    enum Reply {
+        Body(Vec<u8>),
+        Net(&'static str),
+    }
+
+    /// Faux client HTTP : repond selon l'URL, memorise les appels.
+    #[derive(Default)]
+    struct FakeHttp {
+        replies: HashMap<String, Reply>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeHttp {
+        fn with(mut self, url: &str, reply: Reply) -> Self {
+            self.replies.insert(url.to_string(), reply);
+            self
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl HttpGet for FakeHttp {
+        fn get(&self, url: &str) -> Result<Option<Vec<u8>>, SkinError> {
+            self.calls.borrow_mut().push(url.to_string());
+            match self.replies.get(url) {
+                Some(Reply::Body(b)) => Ok(Some(b.clone())),
+                Some(Reply::Net(m)) => Err(SkinError::Network((*m).to_string())),
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn png_sized(w: u32, h: u32, pixel: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(pixel));
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    fn skin_png(pixel: [u8; 4]) -> Vec<u8> {
+        png_sized(64, 64, pixel)
+    }
+
+    /// Serveur Mojang factice complet qui sert `png` pour "Izouku".
+    fn mojang_serving(png: Vec<u8>) -> FakeHttp {
+        let profile = format!(r#"{{"id":"{UUID}","name":"Izouku"}}"#).into_bytes();
+        let textures = format!(
+            r#"{{"textures":{{"SKIN":{{"url":"http://textures.minecraft.net/texture/{HASH}"}}}}}}"#
+        );
+        let value = STANDARD.encode(textures);
+        let session =
+            format!(r#"{{"id":"{UUID}","properties":[{{"name":"textures","value":"{value}"}}]}}"#)
+                .into_bytes();
+        FakeHttp::default()
+            .with(PROFILE_URL, Reply::Body(profile))
+            .with(SESSION_URL, Reply::Body(session))
+            .with(TEXTURE_URL, Reply::Body(png))
+    }
+
+    fn decoded(png: &[u8]) -> Skin {
+        decode_skin_png(png, Some(SkinModel::Classic)).unwrap()
+    }
+
+    fn temp_cache() -> (tempfile::TempDir, SkinCache) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SkinCache::new(dir.path().join("skins"));
+        (dir, cache)
+    }
+
+    #[test]
+    fn file_wins_over_username() {
+        let (dir, cache) = temp_cache();
+        let file_png = skin_png([200, 10, 10, 255]);
+        let path = dir.path().join("mon_skin.png");
+        std::fs::write(&path, &file_png).unwrap();
+        let http = mojang_serving(skin_png([1, 2, 3, 255]));
+        let settings = Settings {
+            skin_file: Some(path),
+            ..Settings::default()
+        };
+        let r = resolve_skin(&settings, &http, &cache);
+        assert_eq!(r.source, SkinSource::File);
+        assert_eq!(r.warning, None);
+        assert_eq!(r.skin, decode_skin_png(&file_png, None).unwrap());
+        assert!(http.calls().is_empty());
+        assert!(cache.load("Izouku").is_none());
+    }
+
+    #[test]
+    fn invalid_file_falls_through_with_warning() {
+        let (dir, cache) = temp_cache();
+        let path = dir.path().join("trop_grand.png");
+        std::fs::write(&path, png_sized(128, 128, [9, 9, 9, 255])).unwrap();
+        let net_png = skin_png([1, 2, 3, 255]);
+        let http = mojang_serving(net_png.clone());
+        let settings = Settings {
+            skin_file: Some(path),
+            ..Settings::default()
+        };
+        let r = resolve_skin(&settings, &http, &cache);
+        assert_eq!(r.source, SkinSource::Network);
+        assert_eq!(r.skin, decoded(&net_png));
+        let w = r.warning.expect("un avertissement est attendu");
+        assert!(!w.is_empty());
+        // Aucun chemin de fichier dans le message.
+        assert!(!w.contains("trop_grand"));
+    }
+
+    #[test]
+    fn invalid_file_falls_through_to_cache() {
+        let (dir, cache) = temp_cache();
+        let cached = skin_png([5, 6, 7, 255]);
+        cache.store("Izouku", &cached, SkinModel::Classic).unwrap();
+        let path = dir.path().join("pas_un_png.png");
+        std::fs::write(&path, b"ceci n'est pas un png").unwrap();
+        let http = FakeHttp::default();
+        let settings = Settings {
+            skin_file: Some(path),
+            ..Settings::default()
+        };
+        let r = resolve_skin(&settings, &http, &cache);
+        assert_eq!(r.source, SkinSource::Cache);
+        assert!(r.warning.is_some());
+        assert!(http.calls().is_empty());
+    }
+
+    #[test]
+    fn missing_or_directory_file_falls_through_with_warning() {
+        let (dir, cache) = temp_cache();
+        for path in [dir.path().join("absent.png"), dir.path().to_path_buf()] {
+            let http = mojang_serving(skin_png([1, 2, 3, 255]));
+            let settings = Settings {
+                skin_file: Some(path),
+                ..Settings::default()
+            };
+            let r = resolve_skin(&settings, &http, &cache);
+            assert_ne!(r.source, SkinSource::File);
+            assert!(r.warning.is_some());
+        }
+    }
+
+    #[test]
+    fn oversized_file_is_refused() {
+        let (dir, cache) = temp_cache();
+        let path = dir.path().join("enorme.png");
+        std::fs::write(&path, vec![0u8; MAX_SKIN_BYTES + 1]).unwrap();
+        assert!(matches!(
+            read_file_limited(&path, MAX_SKIN_BYTES),
+            Err(SkinError::TooLarge)
+        ));
+        let settings = Settings {
+            skin_file: Some(path),
+            ..Settings::default()
+        };
+        let r = resolve_skin(&settings, &FakeHttp::default(), &cache);
+        assert_eq!(r.source, SkinSource::Fallback);
+        assert!(r.warning.is_some());
+    }
+
+    #[test]
+    fn read_file_limited_accepts_file_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pile.bin");
+        std::fs::write(&path, vec![1u8; 100]).unwrap();
+        assert_eq!(read_file_limited(&path, 100).unwrap().len(), 100);
+        assert!(matches!(
+            read_file_limited(&path, 99),
+            Err(SkinError::TooLarge)
+        ));
+        assert!(matches!(
+            read_file_limited(dir.path(), 100),
+            Err(SkinError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn cache_hit_makes_no_request() {
+        let (_dir, cache) = temp_cache();
+        let cached = skin_png([5, 6, 7, 255]);
+        cache.store("Izouku", &cached, SkinModel::Classic).unwrap();
+        let http = FakeHttp::default();
+        let r = resolve_skin(&Settings::default(), &http, &cache);
+        assert_eq!(r.source, SkinSource::Cache);
+        assert_eq!(r.warning, None);
+        assert_eq!(r.skin, decoded(&cached));
+        assert!(http.calls().is_empty());
+    }
+
+    #[test]
+    fn network_result_is_cached() {
+        let (_dir, cache) = temp_cache();
+        let net_png = skin_png([11, 22, 33, 255]);
+        let http = mojang_serving(net_png.clone());
+        let r = resolve_skin(&Settings::default(), &http, &cache);
+        assert_eq!(r.source, SkinSource::Network);
+        assert_eq!(r.warning, None);
+        assert_eq!(r.skin, decoded(&net_png));
+        assert_eq!(cache.load("Izouku"), Some(decoded(&net_png)));
+    }
+
+    #[test]
+    fn resolve_skin_falls_back_when_offline_and_cache_empty() {
+        let (_dir, cache) = temp_cache();
+        let http = FakeHttp::default().with(PROFILE_URL, Reply::Net("offline"));
+        let r = resolve_skin(&Settings::default(), &http, &cache);
+        assert_eq!(r.source, SkinSource::Fallback);
+        assert_eq!(r.skin, fallback_skin());
+        let w = r.warning.expect("un avertissement est attendu");
+        // Pas de detail technique brut dans le message.
+        assert!(!w.contains("offline"));
+    }
+
+    #[test]
+    fn unknown_user_falls_back_with_warning() {
+        let (_dir, cache) = temp_cache();
+        let http = FakeHttp::default();
+        let r = resolve_skin(&Settings::default(), &http, &cache);
+        assert_eq!(r.source, SkinSource::Fallback);
+        assert_eq!(r.skin, fallback_skin());
+        assert!(r.warning.is_some());
+    }
+
+    #[test]
+    fn invalid_username_falls_back_without_request() {
+        let (_dir, cache) = temp_cache();
+        let http = FakeHttp::default();
+        let settings = Settings {
+            skin_username: "../x".to_string(),
+            ..Settings::default()
+        };
+        let r = resolve_skin(&settings, &http, &cache);
+        assert_eq!(r.source, SkinSource::Fallback);
+        assert!(r.warning.is_some());
+        assert!(http.calls().is_empty());
+    }
+
+    #[test]
+    fn refresh_sends_nothing_when_skin_unchanged() {
+        let (_dir, cache) = temp_cache();
+        let png = skin_png([5, 6, 7, 255]);
+        cache.store("Izouku", &png, SkinModel::Classic).unwrap();
+        let http = mojang_serving(png.clone());
+        let cached = cache.load("Izouku").unwrap();
+        assert_eq!(refresh_from_network(&http, &cache, "Izouku", &cached), None);
+        assert_eq!(http.calls().len(), 3);
+    }
+
+    #[test]
+    fn refresh_returns_new_skin_when_changed() {
+        let (_dir, cache) = temp_cache();
+        let old = skin_png([5, 6, 7, 255]);
+        let new = skin_png([100, 110, 120, 255]);
+        cache.store("Izouku", &old, SkinModel::Classic).unwrap();
+        let http = mojang_serving(new.clone());
+        let cached = cache.load("Izouku").unwrap();
+        let got = refresh_from_network(&http, &cache, "Izouku", &cached);
+        assert_eq!(got, Some(decoded(&new)));
+        // Le cache est mis a jour pour le prochain demarrage.
+        assert_eq!(cache.load("Izouku"), Some(decoded(&new)));
+    }
+
+    #[test]
+    fn refresh_ignores_network_errors() {
+        let (_dir, cache) = temp_cache();
+        let png = skin_png([5, 6, 7, 255]);
+        cache.store("Izouku", &png, SkinModel::Classic).unwrap();
+        let http = FakeHttp::default().with(PROFILE_URL, Reply::Net("offline"));
+        let cached = cache.load("Izouku").unwrap();
+        assert_eq!(refresh_from_network(&http, &cache, "Izouku", &cached), None);
+        assert_eq!(cache.load("Izouku"), Some(cached));
+    }
+}

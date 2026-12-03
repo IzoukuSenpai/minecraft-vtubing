@@ -12,3 +12,15 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[dependencies]
+directories = "6.0.0"
+egui = { version = "0.38", default-features = false }
+mcv-skin = { version = "0.1.0", path = "../mcv-skin" }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+
+[dev-dependencies]
+base64 = "0.23.1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+tempfile = "3.27.0"
