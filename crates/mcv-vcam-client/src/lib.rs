@@ -5,7 +5,21 @@
 //! Media Foundation ont lieu sur un thread dedie du crate, pilote par des
 //! commandes sur un canal. L'API publique est sure : aucun objet COM ne
 //! traverse un thread, l'arret est borne dans le temps (3 s) et ne peut pas
-//! bloquer l'appelant, y compris depuis `Drop`.
+//! bloquer l'appelant, y compris depuis `Drop`. Seul `Drop` est borne dans le
+//! temps : si le backend se bloque dans un appel Media Foundation,
+//! `status()` peut rester `Starting` indefiniment et les commandes suivantes
+//! restent en file (l'app peut afficher un delai cote interface).
+//!
+//! # Windows 11 uniquement (par conception)
+//!
+//! `windows` importe `MFCreateVirtualCamera` et `MFIsVirtualCameraTypeSupported`
+//! de `mfsensorgroup.dll` par la table d'imports (lien statique). Avant
+//! Windows 11 (build < 22000), ces exports manquent : le chargeur refuse de
+//! lancer l'exe, avant tout code Rust. Il n'existe donc aucun chemin
+//! gracieux pour Windows 10 : la spec exclut Windows 10 et l'installeur
+//! impose `MinVersion=10.0.22000` (Tache 9). `VcamStatus::NotSupported`
+//! reste possible sur Windows 11, par exemple quand
+//! `MFIsVirtualCameraTypeSupported` renvoie faux ou une erreur.
 //!
 //! `unsafe` est confine au module `backend` (frontiere FFI COM, Windows).
 //! Aucun texte d'erreur du systeme n'est expose : seulement un HRESULT brut.
@@ -17,6 +31,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -38,13 +53,10 @@ pub mod hresult {
     pub const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
     pub const E_UNEXPECTED: i32 = 0x8000_FFFF_u32 as i32;
     pub const E_FAIL: i32 = 0x8000_4005_u32 as i32;
-    pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
     pub const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154_u32 as i32;
-    pub const ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
     pub const ERROR_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
-    pub const ERROR_MOD_NOT_FOUND: i32 = 0x8007_007E_u32 as i32;
-    pub const ERROR_NOT_SUPPORTED: i32 = 0x8007_0032_u32 as i32;
     pub const RPC_E_WRONG_THREAD: i32 = 0x8001_010E_u32 as i32;
+    pub const CO_E_NOTINITIALIZED: i32 = 0x8004_01F0_u32 as i32;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +65,11 @@ pub enum VcamStatus {
     Starting,
     /// `MFCreateVirtualCamera` + `Start` reussis ; aucune garantie qu'un lecteur existe.
     Started,
-    /// Build < 22000 ou type `SoftwareCameraSource` non supporte.
+    /// `MFIsVirtualCameraTypeSupported(SoftwareCameraSource)` renvoie faux ou
+    /// une erreur (Windows 11 sans cette prise en charge). Ce n'est pas le cas
+    /// d'un build < 22000 : l'exe ne demarre alors pas du tout (lien statique
+    /// de `mfsensorgroup.dll`, voir la doc du crate ; l'installeur impose
+    /// `MinVersion=10.0.22000`).
     NotSupported,
     /// CLSID absent de HKLM, ou chemin de la DLL hors Program Files.
     NotInstalled,
@@ -71,17 +87,14 @@ pub enum VcamError {
 }
 
 /// Correspondance HRESULT -> statut (voir le tableau du rapport de la Tache 6).
-/// Mesure sur le spike : 0x80040154 (classe non enregistree) et 0x80070003
-/// (enregistree seulement par utilisateur). Les autres codes des familles
-/// "introuvable" et "non supporte" sont des deductions prudentes.
+/// Seuls les codes mesures sur le spike (0x80040154 classe non enregistree,
+/// 0x80070003 enregistree seulement par utilisateur) et celui nomme par le
+/// brief (E_ACCESSDENIED) sont mappes ; tout autre code reste `Failed(hr)`.
 pub fn status_from_hresult(hr: i32) -> VcamStatus {
     use hresult::*;
     match hr {
         E_ACCESSDENIED => VcamStatus::PrivacyBlocked,
-        REGDB_E_CLASSNOTREG | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_MOD_NOT_FOUND => {
-            VcamStatus::NotInstalled
-        }
-        E_NOTIMPL | ERROR_NOT_SUPPORTED => VcamStatus::NotSupported,
+        REGDB_E_CLASSNOTREG | ERROR_PATH_NOT_FOUND => VcamStatus::NotInstalled,
         other => VcamStatus::Failed(other),
     }
 }
@@ -135,6 +148,7 @@ pub struct VcamController {
     tx: Sender<Cmd>,
     status: Shared,
     done_rx: Receiver<()>,
+    closing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     timeout: Duration,
 }
@@ -155,11 +169,13 @@ impl VcamController {
         let (done_tx, done_rx) = mpsc::channel();
         let status: Shared = Arc::new(Mutex::new(VcamStatus::Off));
         let thread_status = Arc::clone(&status);
+        let closing = Arc::new(AtomicBool::new(false));
+        let thread_closing = Arc::clone(&closing);
         let spawned = std::thread::Builder::new()
             .name("mcv-vcam".into())
             .spawn(move || {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    run_loop(backend, rx, &thread_status, &*wake);
+                    run_loop(backend, rx, &thread_status, &thread_closing, &*wake);
                 }));
                 let _ = done_tx.send(());
             });
@@ -174,6 +190,7 @@ impl VcamController {
             tx,
             status,
             done_rx,
+            closing,
             thread,
             timeout,
         }
@@ -201,6 +218,8 @@ impl VcamController {
 
 impl Drop for VcamController {
     fn drop(&mut self) {
+        // Un `Start` deja en file ne doit pas creer une camera pour la retirer aussitot.
+        self.closing.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Shutdown);
         // Attente bornee : si le backend bloque, le thread est abandonne
         // (detache) et l'appelant n'attend jamais plus que `timeout`.
@@ -216,6 +235,7 @@ struct Core<'a, B: VirtualCameraBackend> {
     backend: B,
     status: &'a Shared,
     wake: &'a (dyn Fn() + Send),
+    closing: &'a AtomicBool,
     running: bool,
     init_error: Option<i32>,
 }
@@ -235,7 +255,7 @@ impl<B: VirtualCameraBackend> Core<'_, B> {
     }
 
     fn start(&mut self) {
-        if self.running {
+        if self.running || self.closing.load(Ordering::SeqCst) {
             return;
         }
         if let Some(hr) = self.init_error {
@@ -288,12 +308,14 @@ fn run_loop<B: VirtualCameraBackend>(
     backend: B,
     rx: Receiver<Cmd>,
     status: &Shared,
+    closing: &AtomicBool,
     wake: &(dyn Fn() + Send),
 ) {
     let mut core = Core {
         backend,
         status,
         wake,
+        closing,
         running: false,
         init_error: None,
     };

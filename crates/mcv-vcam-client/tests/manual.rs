@@ -3,9 +3,10 @@
 //! - `real_api_probe_never_crashes` tourne partout (CI comprise) : sans DLL
 //!   installee ou sans Frame Server, le statut est propre, jamais un echec brut.
 //! - Les autres sont `#[ignore]` (PC reel, non eleve) :
-//!   `cargo test -p mcv-vcam-client --test manual -- --ignored --nocapture --test-threads=1`
-//!   `MCV_VCAM_TEST_CLSID` (GUID entre accolades) choisit une autre classe
-//!   deja enregistree (ex. celle du spike) ; sinon le CLSID de production.
+//!   `cargo test -p mcv-vcam-client --features test-clsid --test manual -- --ignored --nocapture --test-threads=1`
+//!   Avec la feature `test-clsid`, `MCV_VCAM_TEST_CLSID` (GUID entre
+//!   accolades) choisit une autre classe deja enregistree (ex. celle du
+//!   spike) ; sinon (et toujours sans la feature) le CLSID de production.
 //!   Les essais ne registrent rien et retirent la camera a la fin.
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
@@ -15,6 +16,12 @@ use std::time::{Duration, Instant};
 
 use mcv_vcam_client::{MfBackend, VcamController, VcamStatus, VirtualCameraBackend};
 
+#[cfg(not(feature = "test-clsid"))]
+fn backend() -> MfBackend {
+    MfBackend::new()
+}
+
+#[cfg(feature = "test-clsid")]
 fn backend() -> MfBackend {
     match std::env::var("MCV_VCAM_TEST_CLSID") {
         Ok(c) => MfBackend::with_clsid(&c).expect("MCV_VCAM_TEST_CLSID must be a braced GUID"),

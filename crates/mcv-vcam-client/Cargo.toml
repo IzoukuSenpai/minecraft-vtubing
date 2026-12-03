@@ -13,6 +13,11 @@ authors.workspace = true
 [lints.rust]
 unsafe_code = "deny"
 
+[features]
+# Expose `MfBackend::with_clsid` (essais manuels avec une autre classe COM).
+# Jamais active par defaut ni par l'app.
+test-clsid = []
+
 [dependencies]
 mcv-ipc = { version = "0.1.0", path = "../mcv-ipc" }
 thiserror = "2.0.21"
@@ -26,3 +31,7 @@ windows = { version = "=0.101.0", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[[example]]
+name = "vcam_probe"
+required-features = ["test-clsid"]

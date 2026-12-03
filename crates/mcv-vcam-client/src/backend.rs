@@ -20,7 +20,7 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
@@ -38,6 +38,7 @@ fn hr_err(e: &windows::core::Error) -> VcamError {
 
 /// `GUID` entre accolades, `{8-4-4-4-12}` hexadecimal : forme verifiee avant
 /// tout passage a Media Foundation ou au registre.
+#[cfg(any(test, feature = "test-clsid"))]
 fn is_braced_guid(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
@@ -75,9 +76,10 @@ impl MfBackend {
         Self::build(VCAM_CLSID_STR.to_owned())
     }
 
-    /// Variante pour les essais manuels (CLSID alternatif). `None` si la
-    /// chaine n'est pas un GUID entre accolades.
-    #[doc(hidden)]
+    /// Variante reservee aux essais (CLSID alternatif). Absente des builds de
+    /// production : feature `test-clsid` (non activee par defaut) ou tests.
+    /// `None` si la chaine n'est pas un GUID entre accolades.
+    #[cfg(any(test, feature = "test-clsid"))]
     pub fn with_clsid(clsid: &str) -> Option<Self> {
         is_braced_guid(clsid).then(|| Self::build(clsid.to_owned()))
     }
@@ -100,6 +102,9 @@ impl MfBackend {
     fn create(&self) -> Result<IMFVirtualCamera, VcamError> {
         if !self.on_owner_thread() {
             return Err(VcamError::Hresult(hresult::RPC_E_WRONG_THREAD));
+        }
+        if !self.mf_init {
+            return Err(VcamError::Hresult(hresult::CO_E_NOTINITIALIZED));
         }
         let clsid = HSTRING::from(self.clsid.as_str());
         // SAFETY: appel sur le thread proprietaire apres CoInitializeEx et
@@ -140,7 +145,8 @@ impl MfBackend {
             "Software\\Classes\\CLSID\\{}\\InprocServer32",
             self.clsid
         ));
-        let flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
+        // REG_SZ seulement, jamais d'expansion de variables d'environnement.
+        let flags = RRF_RT_REG_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY;
         let mut size = 0u32;
         // SAFETY: `subkey` est une HSTRING valide terminee par NUL ; sans
         // tampon de donnees, la fonction ne fait qu'ecrire la taille requise
@@ -276,13 +282,21 @@ impl VirtualCameraBackend for MfBackend {
     }
 
     fn thread_init(&mut self) -> Result<(), VcamError> {
-        // SAFETY: appel sur le thread dedie, qui ne fait aucun autre COM
-        // avant ; MTA, jamais de pompe de messages requise.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|e| hr_err(&e))?;
-        self.com_init = true;
-        self.owner = Some(std::thread::current().id());
+        if self.mf_init && self.on_owner_thread() {
+            return Ok(()); // idempotent : un seul appariement init/exit
+        }
+        if !self.com_init {
+            // SAFETY: appel sur le thread dedie, qui ne fait aucun autre COM
+            // avant ; MTA, jamais de pompe de messages requise. Le drapeau
+            // `com_init` garantit un seul CoInitializeEx par CoUninitialize.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                .ok()
+                .map_err(|e| hr_err(&e))?;
+            self.com_init = true;
+            self.owner = Some(std::thread::current().id());
+        } else if !self.on_owner_thread() {
+            return Err(VcamError::Hresult(hresult::RPC_E_WRONG_THREAD));
+        }
         // SAFETY: COM initialise sur ce thread ; sans socket (aucun reseau).
         // Appaire avec `MFShutdown` dans `thread_exit`.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(|e| hr_err(&e))?;
@@ -328,11 +342,14 @@ impl Drop for MfBackend {
 }
 
 /// Ouvre `ms-settings:privacy-webcam` (chaine fixe, aucun argument libre).
-/// Non bloquant : le `ShellExecute` part sur un thread ephemere.
-pub fn open_privacy_settings() {
+/// Non bloquant : le `ShellExecute` part sur un thread ephemere et `on_done`
+/// (appele sur ce thread) recoit `true` si Windows a accepte la demande
+/// (code de retour > 32), `false` sinon. Si le thread ne peut pas etre cree,
+/// `on_done` n'est pas appele.
+pub fn open_privacy_settings(on_done: impl FnOnce(bool) + Send + 'static) {
     let _ = std::thread::Builder::new()
         .name("mcv-open-settings".into())
-        .spawn(|| {
+        .spawn(move || {
             // SAFETY: thread ephemere ; STA comme l'exige ShellExecute ; si
             // l'init echoue on n'appelle pas CoUninitialize.
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
@@ -340,7 +357,7 @@ pub fn open_privacy_settings() {
             // terminees par NUL et vivantes pendant l'appel ; pas de fenetre
             // parente, pas de parametres, pas de repertoire : seule la
             // constante `ms-settings:privacy-webcam` est transmise.
-            let _ = unsafe {
+            let instance = unsafe {
                 ShellExecuteW(
                     Some(HWND::default()),
                     &HSTRING::from("open"),
@@ -350,10 +367,13 @@ pub fn open_privacy_settings() {
                     SW_SHOWNORMAL,
                 )
             };
+            // Doc ShellExecute : une valeur > 32 signifie le succes.
+            let ok = instance.0 as isize > 32;
             if com {
                 // SAFETY: appaire avec le CoInitializeEx reussi ci-dessus.
                 unsafe { CoUninitialize() };
             }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_done(ok)));
         });
 }
 
@@ -376,6 +396,27 @@ mod tests {
     fn with_clsid_rejects_non_guid() {
         assert!(MfBackend::with_clsid("not a guid").is_none());
         assert!(MfBackend::with_clsid(VCAM_CLSID_STR).is_some());
+    }
+
+    #[test]
+    fn thread_init_is_idempotent_and_exit_pairs_once() {
+        let mut b = MfBackend::new();
+        let first = b.thread_init();
+        let second = b.thread_init();
+        assert_eq!(first, second, "second call repeats the outcome, no re-init");
+        b.thread_exit();
+        assert!(!b.com_init && !b.mf_init);
+        b.thread_exit(); // deuxieme sortie : sans effet
+    }
+
+    #[test]
+    fn create_refuses_while_mf_is_not_initialised() {
+        let mut b = MfBackend::new();
+        b.owner = Some(std::thread::current().id());
+        assert_eq!(
+            b.start(),
+            Err(VcamError::Hresult(hresult::CO_E_NOTINITIALIZED))
+        );
     }
 
     #[test]

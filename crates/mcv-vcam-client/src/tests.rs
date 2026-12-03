@@ -22,6 +22,7 @@ struct Fake {
     start_result: Arc<Mutex<Result<(), VcamError>>>,
     panic_in_start: Arc<Mutex<bool>>,
     block_stop: bool,
+    remove_delay: Duration,
 }
 
 impl Fake {
@@ -33,6 +34,7 @@ impl Fake {
             start_result: Arc::new(Mutex::new(Ok(()))),
             panic_in_start: Arc::default(),
             block_stop: false,
+            remove_delay: Duration::ZERO,
         }
     }
     fn count<T>(&self, f: impl FnOnce(&Calls) -> T) -> T {
@@ -62,6 +64,7 @@ impl VirtualCameraBackend for Fake {
     }
     fn remove_stale(&mut self) {
         self.calls.lock().unwrap().remove_stale += 1;
+        std::thread::sleep(self.remove_delay);
     }
     fn thread_init(&mut self) -> Result<(), VcamError> {
         self.calls.lock().unwrap().thread_init += 1;
@@ -354,10 +357,11 @@ fn hresult_mapping_table() {
     assert_eq!(m(0x8007_0005), PrivacyBlocked);
     assert_eq!(m(0x8004_0154), NotInstalled);
     assert_eq!(m(0x8007_0003), NotInstalled);
-    assert_eq!(m(0x8007_0002), NotInstalled);
-    assert_eq!(m(0x8007_007E), NotInstalled);
-    assert_eq!(m(0x8000_4001), NotSupported);
-    assert_eq!(m(0x8007_0032), NotSupported);
+    // Non mesures : restent des echecs bruts.
+    assert_eq!(m(0x8007_0002), Failed(0x8007_0002_u32 as i32));
+    assert_eq!(m(0x8007_007E), Failed(0x8007_007E_u32 as i32));
+    assert_eq!(m(0x8000_4001), Failed(0x8000_4001_u32 as i32));
+    assert_eq!(m(0x8007_0032), Failed(0x8007_0032_u32 as i32));
     assert_eq!(m(0xC00D_36B2), Failed(0xC00D_36B2_u32 as i32));
     assert_eq!(m(0xC00D_36D5), Failed(0xC00D_36D5_u32 as i32));
     assert_eq!(m(0x8000_FFFF), Failed(hresult::E_UNEXPECTED));
@@ -367,4 +371,42 @@ fn hresult_mapping_table() {
 fn error_text_carries_only_the_hresult() {
     let t = VcamError::Hresult(0x8007_0005_u32 as i32).to_string();
     assert_eq!(t, "virtual camera call failed: HRESULT 0x80070005");
+}
+
+#[test]
+fn queued_start_during_drop_does_not_create_a_camera() {
+    let mut fake = Fake::new();
+    fake.remove_delay = Duration::from_millis(300);
+    let ctl = VcamController::spawn(fake.clone(), noop());
+    ctl.cleanup_stale(); // occupe le thread dedie 300 ms
+    ctl.start(); // en file derriere
+    std::thread::sleep(Duration::from_millis(50));
+    drop(ctl);
+    assert_eq!(fake.count(|c| c.remove_stale), 1);
+    assert_eq!(fake.count(|c| c.start), 0, "no create-then-remove on close");
+    assert_eq!(fake.count(|c| c.stop), 0);
+    assert_eq!(fake.count(|c| c.thread_exit), 1);
+}
+
+#[test]
+fn cleanup_stale_is_skipped_when_unsupported() {
+    let mut fake = Fake::new();
+    fake.supported = false;
+    let ctl = VcamController::spawn(fake.clone(), noop());
+    ctl.cleanup_stale();
+    ctl.start(); // ordre garanti : quand NotSupported est publie, cleanup est passe
+    wait_for(&ctl, VcamStatus::NotSupported);
+    assert_eq!(fake.count(|c| c.remove_stale), 0);
+}
+
+#[test]
+fn stop_during_failed_resets_to_off_without_backend_stop() {
+    let fake = Fake::new();
+    *fake.start_result.lock().unwrap() = Err(VcamError::Hresult(0xC00D_36B2_u32 as i32));
+    let ctl = VcamController::spawn(fake.clone(), noop());
+    ctl.start();
+    wait_for(&ctl, VcamStatus::Failed(0xC00D_36B2_u32 as i32));
+    ctl.stop();
+    wait_for(&ctl, VcamStatus::Off);
+    assert_eq!(fake.count(|c| c.stop), 0);
 }
