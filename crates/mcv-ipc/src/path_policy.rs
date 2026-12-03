@@ -25,7 +25,14 @@ fn is_sep(c: char) -> bool {
 pub fn strip_verbatim(path: &Path) -> Option<PathBuf> {
     let s = path.to_str()?;
     let rest = match s.get(..VERBATIM.len()) {
-        Some(prefix) if prefix == VERBATIM => s.get(VERBATIM.len()..)?,
+        // En forme verbatim, `/` n'est pas un separateur pour Windows : refuse.
+        Some(prefix) if prefix == VERBATIM => {
+            let rest = s.get(VERBATIM.len()..)?;
+            if rest.contains('/') {
+                return None;
+            }
+            rest
+        }
         // Le slash avant est normalise par Win32 mais ne donne pas un chemin verbatim : refuse.
         _ if s.starts_with("\\\\") || s.starts_with("//") => return None,
         _ => s,
@@ -37,6 +44,29 @@ pub fn strip_verbatim(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(rest))
+}
+
+/// Noms de peripheriques DOS reserves (`NUL`, `CON`, `COM1`, `LPT` + exposant
+/// 1, 2 ou 3...), avec ou sans extension, points ou espaces finaux : Windows
+/// les resout vers le peripherique quel que soit le suffixe.
+fn is_dos_device(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let up = stem.to_ascii_uppercase();
+    if matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    let mut chars = up.chars();
+    let head: String = chars.by_ref().take(3).collect();
+    if head != "COM" && head != "LPT" {
+        return false;
+    }
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}'),
+        _ => false,
+    }
 }
 
 /// Lecteur (majuscule) et composantes (minuscules ASCII) d'un chemin final.
@@ -53,7 +83,7 @@ fn normalize(path: &Path) -> Option<(u8, Vec<String>)> {
         if part == "." || part == ".." {
             return None;
         }
-        if part.ends_with('.') || part.ends_with(' ') {
+        if part.ends_with('.') || part.ends_with(' ') || is_dos_device(part) {
             return None;
         }
         if part
@@ -74,7 +104,11 @@ pub fn is_inside(root: &Path, candidate: &Path) -> bool {
     let (Some((rd, rc)), Some((cd, cc))) = (normalize(root), normalize(candidate)) else {
         return false;
     };
-    rd == cd && cc.len() >= rc.len() && cc.iter().zip(rc.iter()).all(|(a, b)| a == b)
+    // Une racine sans composante (`C:\`) accepterait tout le lecteur : refusee.
+    !rc.is_empty()
+        && rd == cd
+        && cc.len() >= rc.len()
+        && cc.iter().zip(rc.iter()).all(|(a, b)| a == b)
 }
 
 #[cfg(test)]
@@ -135,6 +169,67 @@ mod tests {
         assert!(!inside("C:\\Program Files\\..", "C:\\Users"));
         assert!(!inside("Program Files", "Program Files\\x"));
         assert!(!inside("", ""));
+        // Racine sans composante : tout le lecteur, refuse.
+        for root in ["C:\\", "C:/", "c:\\", "\\\\?\\C:\\", "C:\\\\"] {
+            assert!(!inside(root, "C:\\Windows\\x"), "{root:?}");
+            assert!(!inside(root, root), "{root:?}");
+        }
+    }
+
+    #[test]
+    fn path_policy_rejects_dos_device_names() {
+        let root = "C:\\Program Files";
+        for name in [
+            "NUL",
+            "nul",
+            "CON",
+            "PRN",
+            "AUX",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "COM\u{b9}",
+            "COM\u{b2}",
+            "COM\u{b3}",
+            "LPT\u{b9}",
+            "LPT\u{b2}",
+            "LPT\u{b3}",
+            "NUL.txt",
+            "aux.dll",
+            "COM1.tar.gz",
+            "CON ",
+            "NUL .txt",
+            "CONIN$",
+            "CONOUT$",
+            "COM0",
+        ] {
+            let cand = format!("C:\\Program Files\\MCV\\{name}");
+            assert!(!inside(root, &cand), "accepte a tort : {cand:?}");
+            let dir = format!("C:\\Program Files\\{name}\\x.dll");
+            assert!(!inside(root, &dir), "accepte a tort : {dir:?}");
+        }
+        for ok in [
+            "COM10",
+            "COMX",
+            "console",
+            "NULL",
+            "LPT",
+            "AUXILIARY.dll",
+            "xCON",
+        ] {
+            let cand = format!("C:\\Program Files\\MCV\\{ok}");
+            assert!(inside(root, &cand), "refuse a tort : {cand:?}");
+        }
+    }
+
+    #[test]
+    fn path_policy_rejects_slash_after_verbatim_prefix() {
+        assert_eq!(strip_verbatim(Path::new("\\\\?\\C:/x")), None);
+        assert_eq!(strip_verbatim(Path::new("\\\\?\\C:\\x/y")), None);
+        assert!(!inside("C:\\Program Files", "\\\\?\\C:\\Program Files/MCV"));
+        // Hors prefixe verbatim, le slash reste un separateur Win32 valide.
+        assert!(inside("C:\\Program Files", "C:/Program Files/MCV"));
     }
 
     #[test]

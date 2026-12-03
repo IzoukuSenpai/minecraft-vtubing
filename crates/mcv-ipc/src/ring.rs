@@ -5,6 +5,10 @@
 //! Regles pour la partie lecteur (DLL dans un service) : jamais d'indexation
 //! directe (`get` partout), jamais d'arithmetique d'offset non verifiee,
 //! toutes les valeurs lues sont revalidees, aucune boucle non bornee.
+//!
+//! Un seul ecrivain par section : le seqlock ne tolere pas deux ecrivains
+//! (deux `seq + 1` identiques feraient accepter une image dechiree). Cette
+//! unicite est imposee cote app (Tache 4, instance unique), pas par ce crate.
 
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -19,6 +23,10 @@ use crate::layout::{
 
 /// Nombre maximal de tentatives de lecture d'une image avant `Err(Torn)`.
 const READ_ATTEMPTS: usize = 3;
+/// Valeur transitoire du magic pendant `initialize` (jamais egale a `MAGIC`).
+const MAGIC_INITIALIZING: u64 = 1;
+/// Tentatives du compare-echange sur `reader_count`.
+const CAS_ATTEMPTS: usize = 16;
 /// Plafond applique au nombre de lecteurs annonce (valeur hostile bornee).
 const MAX_READER_COUNT: u64 = 1024;
 
@@ -61,7 +69,8 @@ impl<'a> Region<'a> {
     }
 
     fn validate_header(&self) -> Result<(), IpcError> {
-        if self.load(H_MAGIC, Ordering::Relaxed)? != MAGIC {
+        // Acquire en premier : se synchronise avec le Release de `initialize`.
+        if self.load(H_MAGIC, Ordering::Acquire)? != MAGIC {
             return Err(IpcError::BadMagic);
         }
         if self.load(H_VERSION, Ordering::Relaxed)? != u64::from(PROTOCOL_VERSION) {
@@ -79,7 +88,7 @@ impl<'a> Region<'a> {
     }
 
     fn latest_slot(&self) -> Result<usize, IpcError> {
-        let raw = self.load(H_LATEST_SLOT, Ordering::Relaxed)?;
+        let raw = self.load(H_LATEST_SLOT, Ordering::Acquire)?;
         usize::try_from(raw)
             .ok()
             .filter(|s| *s < SLOT_COUNT)
@@ -113,30 +122,34 @@ impl<'a> SharedFrames<'a> {
         })
     }
 
-    /// Cote createur : ecrit magic, version, geometrie et remet les compteurs
-    /// et les en-tetes d'emplacement a zero.
-    pub fn initialize(&self) {
+    /// Cote createur seulement : ecrit magic, version, geometrie et remet les
+    /// compteurs et les en-tetes d'emplacement a zero. Ne reussit qu'une fois
+    /// par section : un compare-echange fait passer le magic de 0 a une valeur
+    /// transitoire ; si la section est deja initialisee (ou en cours), renvoie
+    /// `Err(AlreadyInitialized)` sans rien modifier. Une section neuve est
+    /// remplie de zeros par le systeme.
+    pub fn initialize(&self) -> Result<(), IpcError> {
         let r = &self.region;
-        for i in 0..HEADER_LEN / 8 {
-            let _ = r.store(i, 0, Ordering::Relaxed);
+        r.cell(H_MAGIC)?
+            .compare_exchange(0, MAGIC_INITIALIZING, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| IpcError::AlreadyInitialized)?;
+        for i in 1..HEADER_LEN / 8 {
+            r.store(i, 0, Ordering::Relaxed)?;
         }
         for slot in 0..SLOT_COUNT {
             for field in [S_SEQ, S_WIDTH, S_HEIGHT, S_FRAME_ID] {
-                if let Ok(cell) = r.slot_word(slot, field) {
-                    cell.store(0, Ordering::Relaxed);
-                }
+                r.slot_word(slot, field)?.store(0, Ordering::Relaxed);
             }
         }
-        let _ = r.store(H_VERSION, u64::from(PROTOCOL_VERSION), Ordering::Relaxed);
-        let _ = r.store(H_HEADER_LEN, HEADER_LEN as u64, Ordering::Relaxed);
-        let _ = r.store(H_SLOT_COUNT, SLOT_COUNT as u64, Ordering::Relaxed);
-        let _ = r.store(H_SLOT_STRIDE, slot_stride() as u64, Ordering::Relaxed);
+        r.store(H_VERSION, u64::from(PROTOCOL_VERSION), Ordering::Relaxed)?;
+        r.store(H_HEADER_LEN, HEADER_LEN as u64, Ordering::Relaxed)?;
+        r.store(H_SLOT_COUNT, SLOT_COUNT as u64, Ordering::Relaxed)?;
+        r.store(H_SLOT_STRIDE, slot_stride() as u64, Ordering::Relaxed)?;
         // Le magic en dernier : une region "annoncee" est complete.
-        let _ = r.store(H_MAGIC, MAGIC, Ordering::Release);
+        r.store(H_MAGIC, MAGIC, Ordering::Release)
     }
 
     pub fn validate_header(&self) -> Result<(), IpcError> {
-        fence(Ordering::Acquire);
         self.region.validate_header()
     }
 
@@ -161,7 +174,7 @@ impl<'a> SharedFrames<'a> {
         self.validate_header()?;
         Ok(FrameReader {
             region: self.region,
-            heartbeat: None,
+            watch: None,
         })
     }
 }
@@ -185,8 +198,15 @@ impl FrameWriter<'_> {
         }
         let r = self.region;
         let slot = (self.latest + 1) % SLOT_COUNT;
+        // Toutes les references sont resolues AVANT d'ouvrir le seqlock : une
+        // erreur ne peut pas laisser `seq` impair.
         let data = r.slot_data(slot, nv12.len().div_ceil(8))?;
         let seq = r.slot_word(slot, S_SEQ)?;
+        let width = r.slot_word(slot, S_WIDTH)?;
+        let height = r.slot_word(slot, S_HEIGHT)?;
+        let id_cell = r.slot_word(slot, S_FRAME_ID)?;
+        let latest_cell = r.cell(H_LATEST_SLOT)?;
+        let counter_cell = r.cell(H_FRAME_COUNTER)?;
 
         let mut frame_id = self.counter.wrapping_add(1);
         if frame_id == 0 {
@@ -198,12 +218,9 @@ impl FrameWriter<'_> {
         seq.store(base.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
 
-        r.slot_word(slot, S_WIDTH)?
-            .store(u64::from(dims.width), Ordering::Relaxed);
-        r.slot_word(slot, S_HEIGHT)?
-            .store(u64::from(dims.height), Ordering::Relaxed);
-        r.slot_word(slot, S_FRAME_ID)?
-            .store(frame_id, Ordering::Relaxed);
+        width.store(u64::from(dims.width), Ordering::Relaxed);
+        height.store(u64::from(dims.height), Ordering::Relaxed);
+        id_cell.store(frame_id, Ordering::Relaxed);
         for (cell, chunk) in data.iter().zip(nv12.chunks(8)) {
             let mut bytes = [0u8; 8];
             if let Some(dst) = bytes.get_mut(..chunk.len()) {
@@ -214,14 +231,17 @@ impl FrameWriter<'_> {
 
         // Fermeture : seq pair (Release), puis publication de l'emplacement.
         seq.store(base.wrapping_add(2), Ordering::Release);
-        r.store(H_LATEST_SLOT, slot as u64, Ordering::Relaxed)?;
-        r.store(H_FRAME_COUNTER, frame_id, Ordering::Release)?;
+        latest_cell.store(slot as u64, Ordering::Release);
+        counter_cell.store(frame_id, Ordering::Release);
         self.latest = slot;
         self.counter = frame_id;
         Ok(frame_id)
     }
 
-    /// Incremente le battement (a appeler au moins toutes les 100 ms).
+    /// Incremente le battement (a appeler au moins toutes les 100 ms). La
+    /// peremption cote lecteur surveille aussi `frame_id` : l'app doit donc
+    /// aussi publier une image au moins toutes les `HEARTBEAT_TIMEOUT_MS`
+    /// (un rendu bloque avec un thread de battement vivant est declare perime).
     pub fn heartbeat(&self) {
         if let Ok(cell) = self.region.cell(H_HEARTBEAT) {
             cell.fetch_add(1, Ordering::Release);
@@ -257,11 +277,20 @@ pub struct FrameMeta {
     pub frame_id: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Watch {
+    beat: u64,
+    beat_at: Instant,
+    frame: u64,
+    frame_at: Instant,
+}
+
 /// Cote DLL.
 pub struct FrameReader<'a> {
     region: Region<'a>,
-    /// Dernier battement observe et instant (horloge locale) de son changement.
-    heartbeat: Option<(u64, Instant)>,
+    /// Dernieres valeurs observees (battement, `frame_id`) et instants
+    /// (horloge locale) de leur dernier changement.
+    watch: Option<Watch>,
 }
 
 impl FrameReader<'_> {
@@ -291,7 +320,7 @@ impl FrameReader<'_> {
             // Dimensions stables : une valeur invalide est hostile, pas torn.
             let dims = dims_from_words(w, h).ok_or(IpcError::BadDims)?;
             let len = dims.nv12_len();
-            let out = dst.get_mut(..len).ok_or(IpcError::BadDims)?;
+            let out = dst.get_mut(..len).ok_or(IpcError::BufferTooSmall)?;
             let data = r.slot_data(slot, len.div_ceil(8))?;
             for (cell, chunk) in data.iter().zip(out.chunks_mut(8)) {
                 let bytes = cell.load(Ordering::Relaxed).to_le_bytes();
@@ -309,30 +338,46 @@ impl FrameReader<'_> {
         Err(IpcError::Torn)
     }
 
-    /// Vrai si le battement n'a pas change depuis `HEARTBEAT_TIMEOUT_MS`
-    /// (horloge locale, jamais une heure ecrite par l'app) ou si `paused`.
-    /// Au premier appel, le battement courant sert de reference.
+    /// Vrai si le battement OU le `frame_id` n'a pas change depuis
+    /// `HEARTBEAT_TIMEOUT_MS` (horloge locale, jamais une heure ecrite par
+    /// l'app) ou si `paused`. Au premier appel, les valeurs courantes servent
+    /// de reference.
     pub fn is_stale(&mut self, now: Instant) -> bool {
-        let paused = self
-            .region
+        let r = self.region;
+        let paused = r
             .load(H_PAUSED, Ordering::Acquire)
             .map(|v| v != 0)
             .unwrap_or(true);
-        let beat = match self.region.load(H_HEARTBEAT, Ordering::Acquire) {
-            Ok(b) => b,
-            Err(_) => return true,
+        let (Ok(beat), Ok(frame)) = (
+            r.load(H_HEARTBEAT, Ordering::Acquire),
+            r.load(H_FRAME_COUNTER, Ordering::Acquire),
+        ) else {
+            return true;
         };
-        let since = match self.heartbeat {
-            Some((last, at)) if last == beat => at,
-            _ => {
-                self.heartbeat = Some((beat, now));
-                now
-            }
+        let mut w = match self.watch {
+            Some(w) => w,
+            None => Watch {
+                beat,
+                beat_at: now,
+                frame,
+                frame_at: now,
+            },
         };
+        if w.beat != beat {
+            w.beat = beat;
+            w.beat_at = now;
+        }
+        if w.frame != frame {
+            w.frame = frame;
+            w.frame_at = now;
+        }
+        self.watch = Some(w);
         if paused {
             return true;
         }
-        now.saturating_duration_since(since) >= Duration::from_millis(HEARTBEAT_TIMEOUT_MS)
+        let limit = Duration::from_millis(HEARTBEAT_TIMEOUT_MS);
+        now.saturating_duration_since(w.beat_at) >= limit
+            || now.saturating_duration_since(w.frame_at) >= limit
     }
 
     /// La DLL annonce la taille negociee.
@@ -345,26 +390,30 @@ impl FrameReader<'_> {
             .store(H_REQ_H, u64::from(dims.height), Ordering::Relaxed);
     }
 
-    pub fn reader_started(&self) {
-        self.adjust_readers(|v| v.saturating_add(1).min(MAX_READER_COUNT));
+    /// Declare un lecteur actif. `false` si la mise a jour a echoue (section
+    /// trop petite, ou contention persistante apres `CAS_ATTEMPTS` essais).
+    pub fn reader_started(&self) -> bool {
+        self.adjust_readers(|v| v.saturating_add(1).min(MAX_READER_COUNT))
     }
 
-    pub fn reader_stopped(&self) {
-        self.adjust_readers(|v| v.saturating_sub(1));
+    /// Declare la fin d'un lecteur. Meme contrat que `reader_started`.
+    pub fn reader_stopped(&self) -> bool {
+        self.adjust_readers(|v| v.saturating_sub(1))
     }
 
-    /// Mise a jour par comparaison-echange, bornee (pas de boucle infinie).
-    fn adjust_readers(&self, f: impl Fn(u64) -> u64) {
+    /// Compare-echange borne ; renvoie `false` en cas d'abandon.
+    fn adjust_readers(&self, f: impl Fn(u64) -> u64) -> bool {
         let Ok(cell) = self.region.cell(H_READER_COUNT) else {
-            return;
+            return false;
         };
         let mut cur = cell.load(Ordering::Relaxed);
-        for _ in 0..8 {
-            match cell.compare_exchange_weak(cur, f(cur), Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return,
+        for _ in 0..CAS_ATTEMPTS {
+            match cell.compare_exchange(cur, f(cur), Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
         }
+        false
     }
 }
 
@@ -378,8 +427,43 @@ mod tests {
 
     fn ready(words: &[AtomicU64]) -> SharedFrames<'_> {
         let s = SharedFrames::new(words).expect("len");
-        s.initialize();
+        s.initialize().expect("section neuve");
         s
+    }
+
+    #[test]
+    fn second_initialize_fails_and_leaves_a_live_section_untouched() {
+        let words = section();
+        let s = ready(&words);
+        let mut w = s.writer().unwrap();
+        let d = dims(64, 48);
+        let src = frame(d, |i| (i % 200) as u8 + 1);
+        let id = w.publish(d, &src).unwrap();
+        w.heartbeat();
+        s.reader().unwrap().publish_requested(dims(1280, 720));
+        let snapshot: Vec<u64> = words[..HEADER_LEN / 8 + 4096]
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        // Un second ouvreur (autre vue sur la meme region) ne peut pas la remettre a zero.
+        let other = SharedFrames::new(&words).unwrap();
+        assert_eq!(other.initialize(), Err(IpcError::AlreadyInitialized));
+        assert_eq!(s.initialize(), Err(IpcError::AlreadyInitialized));
+        let after: Vec<u64> = words[..HEADER_LEN / 8 + 4096]
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(snapshot, after);
+        let mut dst = vec![0u8; d.nv12_len()];
+        let meta = other.reader().unwrap().read_latest(&mut dst).unwrap();
+        assert_eq!(meta.frame_id, id);
+        assert_eq!(dst, src);
+        // Magic transitoire (createur plante a mi-initialisation) : refuse aussi.
+        let half = section();
+        half[H_MAGIC].store(1, Ordering::Relaxed);
+        let h = SharedFrames::new(&half).unwrap();
+        assert_eq!(h.initialize(), Err(IpcError::AlreadyInitialized));
+        assert_eq!(h.validate_header(), Err(IpcError::BadMagic));
     }
 
     fn set(words: &[AtomicU64], i: usize, v: u64) {
@@ -515,9 +599,12 @@ mod tests {
         let mut r = s.reader().unwrap();
         assert_eq!(
             r.read_latest(&mut [0u8; 10]).unwrap_err(),
-            IpcError::BadDims
+            IpcError::BufferTooSmall
         );
-        assert_eq!(r.read_latest(&mut []).unwrap_err(), IpcError::BadDims);
+        assert_eq!(
+            r.read_latest(&mut []).unwrap_err(),
+            IpcError::BufferTooSmall
+        );
     }
 
     #[test]
@@ -657,25 +744,30 @@ mod tests {
     fn heartbeat_staleness() {
         let words = section();
         let s = ready(&words);
-        let w = s.writer().unwrap();
+        let mut w = s.writer().unwrap();
         let mut r = s.reader().unwrap();
+        let d = dims(32, 32);
+        let img = frame(d, |_| 1);
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         assert!(!r.is_stale(t0));
         assert!(!r.is_stale(t0 + ms(499)));
         assert!(r.is_stale(t0 + ms(500)));
         assert!(r.is_stale(t0 + ms(5000)));
-        // Un battement remet a frais.
+        // Battement ET image : remet a frais.
         w.heartbeat();
+        w.publish(d, &img).unwrap();
         assert!(!r.is_stale(t0 + ms(5001)));
         assert!(!r.is_stale(t0 + ms(5400)));
         assert!(r.is_stale(t0 + ms(5501)));
-        // Pause : perime tout de suite, meme avec un battement frais.
+        // Pause : perime tout de suite, meme avec battement et image frais.
         w.heartbeat();
+        w.publish(d, &img).unwrap();
         w.set_paused(true);
         assert!(r.is_stale(t0 + ms(5502)));
         w.set_paused(false);
         w.heartbeat();
+        w.publish(d, &img).unwrap();
         assert!(!r.is_stale(t0 + ms(5503)));
         // Horloge qui recule : pas de panique, pas perime.
         assert!(!r.is_stale(t0));
@@ -685,18 +777,53 @@ mod tests {
     }
 
     #[test]
+    fn live_heartbeat_with_stuck_renderer_is_stale() {
+        let words = section();
+        let s = ready(&words);
+        let mut w = s.writer().unwrap();
+        let mut r = s.reader().unwrap();
+        let d = dims(32, 32);
+        let img = frame(d, |_| 1);
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        w.publish(d, &img).unwrap();
+        assert!(!r.is_stale(t0));
+        // Le battement continue, aucune nouvelle image : perime des 500 ms.
+        for step in 1..=4u64 {
+            w.heartbeat();
+            assert!(!r.is_stale(t0 + ms(step * 100)), "step {step}");
+        }
+        w.heartbeat();
+        assert!(r.is_stale(t0 + ms(500)));
+        // Une image remet a frais.
+        w.heartbeat();
+        w.publish(d, &img).unwrap();
+        assert!(!r.is_stale(t0 + ms(501)));
+        // Inversement, des images sans battement sont perimees aussi.
+        w.publish(d, &img).unwrap();
+        assert!(!r.is_stale(t0 + ms(900)));
+        w.publish(d, &img).unwrap();
+        assert!(r.is_stale(t0 + ms(1001)));
+    }
+
+    #[test]
     fn heartbeat_wraparound() {
         let words = section();
         let s = ready(&words);
         set(&words, H_HEARTBEAT, u64::MAX);
-        let w = s.writer().unwrap();
+        let mut w = s.writer().unwrap();
         let mut r = s.reader().unwrap();
+        let d = dims(32, 32);
+        let img = frame(d, |_| 1);
+        w.publish(d, &img).unwrap();
         let t0 = Instant::now();
         assert!(!r.is_stale(t0));
         w.heartbeat();
         assert_eq!(words[H_HEARTBEAT].load(Ordering::Relaxed), 0);
+        w.publish(d, &img).unwrap();
         assert!(!r.is_stale(t0 + Duration::from_millis(499)));
         w.heartbeat();
+        w.publish(d, &img).unwrap();
         assert!(!r.is_stale(t0 + Duration::from_millis(600)));
     }
 
@@ -732,17 +859,17 @@ mod tests {
         let w = s.writer().unwrap();
         let r = s.reader().unwrap();
         assert_eq!(w.reader_count(), 0);
-        r.reader_started();
-        r.reader_started();
+        assert!(r.reader_started());
+        assert!(r.reader_started());
         assert_eq!(w.reader_count(), 2);
-        r.reader_stopped();
+        assert!(r.reader_stopped());
         assert_eq!(w.reader_count(), 1);
-        r.reader_stopped();
-        r.reader_stopped();
+        assert!(r.reader_stopped());
+        assert!(r.reader_stopped());
         assert_eq!(w.reader_count(), 0, "pas de sous-debordement");
         set(&words, H_READER_COUNT, u64::MAX);
         assert_eq!(w.reader_count(), MAX_READER_COUNT as u32);
-        r.reader_started();
+        assert!(r.reader_started());
         assert!(w.reader_count() as u64 <= MAX_READER_COUNT);
         set(&words, H_READER_COUNT, 1 << 40);
         assert_eq!(w.reader_count(), MAX_READER_COUNT as u32);
@@ -754,10 +881,11 @@ mod tests {
         let s = ready(&words);
         let d = dims(128, 72);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let (ok, torn) = std::thread::scope(|scope| {
+        let (ok, torn, odd_seen, distinct) = std::thread::scope(|scope| {
             let writer = s.writer().unwrap();
             let mut reader = s.reader().unwrap();
             let stop = &stop;
+            let words = &words;
             scope.spawn(move || {
                 let mut w = writer;
                 let mut buf = vec![0u8; d.nv12_len()];
@@ -769,10 +897,19 @@ mod tests {
                 }
             });
             let mut dst = vec![0u8; d.nv12_len()];
-            let (mut ok, mut torn) = (0u64, 0u64);
+            let (mut ok, mut torn, mut odd_seen) = (0u64, 0u64, 0u64);
             let mut last_id = 0u64;
+            let mut distinct = 0u64;
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(2) {
+                // Preuve de contention : on observe directement un emplacement
+                // en cours d'ecriture (seq impair) pendant que le lecteur travaille.
+                for slot in 0..SLOT_COUNT {
+                    let seq = words[slot_base_word(slot).unwrap() + S_SEQ].load(Ordering::Relaxed);
+                    if seq & 1 == 1 {
+                        odd_seen += 1;
+                    }
+                }
                 match reader.read_latest(&mut dst) {
                     Ok(meta) => {
                         ok += 1;
@@ -781,6 +918,9 @@ mod tests {
                         assert!(dst.iter().all(|b| *b == first), "image dechiree acceptee");
                         assert_eq!(meta.dims, d);
                         assert!(meta.frame_id >= last_id, "frame_id recule");
+                        if meta.frame_id != last_id {
+                            distinct += 1;
+                        }
                         last_id = meta.frame_id;
                     }
                     Err(IpcError::Torn) | Err(IpcError::NoFrame) => torn += 1,
@@ -788,9 +928,14 @@ mod tests {
                 }
             }
             stop.store(true, Ordering::Relaxed);
-            (ok, torn)
+            (ok, torn, odd_seen, distinct)
         });
         assert!(ok > 0, "aucune lecture reussie (torn = {torn})");
+        assert!(distinct > 10, "peu d'images distinctes : {distinct}");
+        assert!(
+            odd_seen > 0,
+            "aucune contention observee : le test ne prouve rien (ok = {ok}, torn = {torn})"
+        );
     }
 
     // Generateur deterministe xorshift64*.
@@ -820,6 +965,57 @@ mod tests {
         }
     }
 
+    /// Oracle independant : ne passe PAR AUCUNE fonction du crate, seulement des
+    /// litteraux du protocole (en-tete 256 o, 3 emplacements de 3 112 960 o,
+    /// magic "MCVVCAM1", version 1, mots magic/version/header_len/slot_count/
+    /// slot_stride aux indices 0..=4, latest_slot 5, frame_counter 6).
+    fn oracle_header_ok(words: &[AtomicU64]) -> bool {
+        let g = |i: usize| words[i].load(Ordering::Relaxed);
+        g(0) == u64::from_le_bytes(*b"MCVVCAM1")
+            && g(1) == 1
+            && g(2) == 256
+            && g(3) == 3
+            && g(4) == 3_112_960
+    }
+
+    type Expected = (u64, (u32, u32), Vec<u8>);
+
+    /// Resultat attendu de `read_latest` (frame_id, dims, octets) ou l'erreur.
+    fn oracle_read(words: &[AtomicU64], dst_len: usize) -> Result<Expected, IpcError> {
+        let g = |i: usize| words[i].load(Ordering::Relaxed);
+        if !oracle_header_ok(words) {
+            return Err(IpcError::BadMagic); // le genre exact n'est pas compare
+        }
+        let latest = g(5);
+        if latest >= 3 {
+            return Err(IpcError::BadSlot);
+        }
+        if g(6) == 0 {
+            return Err(IpcError::NoFrame);
+        }
+        let base = (256 + latest as usize * 3_112_960) / 8;
+        if g(base) % 2 == 1 {
+            return Err(IpcError::Torn);
+        }
+        let (w, h) = (g(base + 1), g(base + 2));
+        let ok = (16..=1920).contains(&w) && (16..=1080).contains(&h) && w % 2 == 0 && h % 2 == 0;
+        if !ok {
+            return Err(IpcError::BadDims);
+        }
+        let len = (w * h * 3 / 2) as usize;
+        if dst_len < len {
+            return Err(IpcError::BufferTooSmall);
+        }
+        let mut bytes = Vec::with_capacity(len + 8);
+        let mut i = base + 8;
+        while bytes.len() < len {
+            bytes.extend_from_slice(&g(i).to_le_bytes());
+            i += 1;
+        }
+        bytes.truncate(len);
+        Ok((g(base + 3), (w as u32, h as u32), bytes))
+    }
+
     #[test]
     fn fuzz_header_never_panics_or_overreads() {
         let words = section();
@@ -828,8 +1024,10 @@ mod tests {
         let mut dst_big = vec![0u8; 1920 * 1080 * 3 / 2];
         let mut dst_small = vec![0u8; 100];
         let mut oks = 0u32;
+        let mut by_err = std::collections::HashMap::new();
         for round in 0..200_000u32 {
-            // En-tete : valide dans 2 cas sur 3, sinon champs aleatoires.
+            // En-tete : valide dans 2 cas sur 3, sinon champs aleatoires ; dans
+            // le cas "valide", on corrompt parfois UN champ pour tester chaque controle.
             let valid = round % 3 != 0;
             for i in 0..HEADER_LEN / 8 {
                 set(&words, i, rng.nasty());
@@ -841,9 +1039,26 @@ mod tests {
                 set(&words, H_SLOT_COUNT, SLOT_COUNT as u64);
                 set(&words, H_SLOT_STRIDE, slot_stride() as u64);
                 set(&words, H_LATEST_SLOT, rng.next() % 4);
+                if round % 7 == 0 {
+                    let field = [
+                        H_MAGIC,
+                        H_VERSION,
+                        H_HEADER_LEN,
+                        H_SLOT_COUNT,
+                        H_SLOT_STRIDE,
+                    ][(rng.next() % 5) as usize];
+                    let cur = words[field].load(Ordering::Relaxed);
+                    set(&words, field, cur ^ (1u64 << (rng.next() % 64)));
+                }
             }
             for slot in 0..SLOT_COUNT {
-                slot_set(&words, slot, S_SEQ, rng.nasty() & !1);
+                let seq = rng.nasty();
+                let seq = if rng.next().is_multiple_of(6) {
+                    seq | 1
+                } else {
+                    seq & !1
+                };
+                slot_set(&words, slot, S_SEQ, seq);
                 if rng.next().is_multiple_of(4) {
                     // Dimensions plausibles et petites : declenche une vraie copie.
                     slot_set(&words, slot, S_WIDTH, 16 + 2 * (rng.next() % 20));
@@ -853,24 +1068,56 @@ mod tests {
                     slot_set(&words, slot, S_HEIGHT, rng.nasty());
                 }
                 slot_set(&words, slot, S_FRAME_ID, rng.nasty());
+                let base = slot_base_word(slot).unwrap() + S_DATA;
+                for k in 0..40 {
+                    words[base + k].store(rng.next(), Ordering::Relaxed);
+                }
             }
-            let _ = s.validate_header();
+            // Oracle de l'en-tete.
+            assert_eq!(
+                s.validate_header().is_ok(),
+                oracle_header_ok(&words),
+                "round {round}"
+            );
             if let Ok(mut r) = s.reader() {
                 let dst = if round % 5 == 0 {
                     &mut dst_small
                 } else {
                     &mut dst_big
                 };
-                if let Ok(meta) = r.read_latest(dst) {
-                    oks += 1;
-                    assert!(meta.dims.validate().is_ok());
-                    assert!(dst.len() >= meta.dims.nv12_len());
+                let guard = dst.len().min(8192);
+                dst[..guard].fill(0xA5);
+                let expected = oracle_read(&words, dst.len());
+                let got = r.read_latest(dst);
+                match (&got, &expected) {
+                    (Ok(meta), Ok((id, (w, h), bytes))) => {
+                        oks += 1;
+                        assert_eq!(meta.frame_id, *id, "round {round}");
+                        assert_eq!((meta.dims.width, meta.dims.height), (*w, *h));
+                        assert_eq!(&dst[..bytes.len()], &bytes[..], "contenu, round {round}");
+                        assert!(
+                            dst[bytes.len().min(guard)..guard]
+                                .iter()
+                                .all(|b| *b == 0xA5),
+                            "ecriture au-dela de l'image"
+                        );
+                    }
+                    (Err(a), Err(b)) => {
+                        *by_err.entry(format!("{a:?}")).or_insert(0u32) += 1;
+                        // Le genre exact compte, sauf pour l'en-tete (deja verifie plus haut).
+                        if oracle_header_ok(&words) {
+                            assert_eq!(a, b, "round {round}");
+                        }
+                    }
+                    _ => panic!("round {round}: obtenu {got:?}, attendu {expected:?}"),
                 }
                 let t = Instant::now();
                 let _ = r.is_stale(t);
                 let _ = r.is_stale(t + Duration::from_secs(1));
-                r.reader_started();
-                r.reader_stopped();
+                let _ = r.reader_started();
+                let _ = r.reader_stopped();
+            } else {
+                assert!(!oracle_header_ok(&words));
             }
             if let Ok(w) = s.writer() {
                 if let Some(d) = w.requested_dims() {
@@ -885,5 +1132,11 @@ mod tests {
             }
         }
         assert!(oks > 1000, "le fuzz doit atteindre la copie ({oks})");
+        for kind in ["BadSlot", "NoFrame", "Torn", "BadDims", "BufferTooSmall"] {
+            assert!(
+                by_err.get(kind).copied().unwrap_or(0) > 100,
+                "chemin {kind} peu couvert : {by_err:?}"
+            );
+        }
     }
 }

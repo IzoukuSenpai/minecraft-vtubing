@@ -105,6 +105,10 @@ pub enum IpcError {
     Stale,
     #[error("aucune image disponible")]
     NoFrame,
+    #[error("tampon de destination trop petit")]
+    BufferTooSmall,
+    #[error("region deja initialisee")]
+    AlreadyInitialized,
 }
 
 #[cfg(test)]

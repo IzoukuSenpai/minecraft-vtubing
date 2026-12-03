@@ -2,6 +2,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::policy::{validate_sid_string, PolicyError};
+
 pub const CAMERA_NAME: &str = "Minecraft VTubing";
 /// GUID genere une fois puis fige. Meme valeur dans la DLL, le client, le
 /// setup et l'installeur.
@@ -15,10 +17,16 @@ pub const HEARTBEAT_TIMEOUT_MS: u64 = 500;
 /// Prefixe de l'espace de noms des sections (session de service : `Global\`).
 pub const SECTION_PREFIX: &str = "Global\\MCV-v1-";
 
-/// Nom de la section partagee : prefixe + 32 hex de sha256 du SID (et du nonce
-/// optionnel). Un separateur et un marqueur evitent toute ambiguite entre
-/// "SID seul" et "SID + nonce".
-pub fn section_name(user_sid: &str, nonce: Option<&[u8; 16]>) -> String {
+/// Nom de la section partagee : prefixe + 32 hex de sha256 de
+/// `sid || 0x00 || (0x00 | 0x01 || nonce)` : l'octet nul separe le SID, et le
+/// marqueur (0x00 sans nonce, 0x01 avec) evite toute ambiguite entre "SID
+/// seul" et "SID + nonce". Toute reimplementation (installeur, script) doit
+/// reproduire exactement cette formule. Le SID est valide (forme
+/// `S-1-5-21-...`, voir `validate_sid_string`), sinon `Err(BadSid)`.
+pub fn section_name(user_sid: &str, nonce: Option<&[u8; 16]>) -> Result<String, PolicyError> {
+    if !validate_sid_string(user_sid) {
+        return Err(PolicyError::BadSid);
+    }
     let mut hasher = Sha256::new();
     hasher.update(user_sid.as_bytes());
     hasher.update([0u8]);
@@ -35,7 +43,7 @@ pub fn section_name(user_sid: &str, nonce: Option<&[u8; 16]>) -> String {
     for byte in digest.iter().take(16) {
         name.push_str(&format!("{byte:02x}"));
     }
-    name
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -64,6 +72,7 @@ mod tests {
     #[test]
     fn section_name_is_stable_and_nonce_changes_it() {
         let sid = "S-1-5-21-1-2-3-1001";
+        let section_name = |s, n| super::section_name(s, n).unwrap();
         let a = section_name(sid, None);
         assert_eq!(a, section_name(sid, None));
         assert!(a.starts_with("Global\\MCV-v1-"));
@@ -84,6 +93,11 @@ mod tests {
         forged.push(1);
         forged.extend_from_slice(&n1);
         let forged = String::from_utf8_lossy(&forged).into_owned();
-        assert_ne!(section_name(&forged, None), b);
+        assert_eq!(
+            super::section_name(&forged, None),
+            Err(crate::policy::PolicyError::BadSid)
+        );
+        assert!(super::section_name("", None).is_err());
+        assert!(super::section_name("S-1-1-0", Some(&n1)).is_err());
     }
 }

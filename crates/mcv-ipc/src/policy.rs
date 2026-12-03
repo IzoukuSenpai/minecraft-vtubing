@@ -10,8 +10,12 @@ const MAX_SID_LEN: usize = 128;
 
 /// READ_CONTROL | SECTION_MAP_WRITE | SECTION_MAP_READ | SECTION_QUERY.
 pub const USER_MASK: u32 = 0x0002_0007;
-/// SECTION_ALL_ACCESS.
+/// SECTION_ALL_ACCESS. Largeur imposee par le brief : la DLL n'a besoin que
+/// de query/read/write, un masque plus etroit serait plus conforme au moindre
+/// privilege (a rouvrir si le brief evolue).
 pub const SERVICE_MASK: u32 = 0x000F_001F;
+/// Premier RID d'un compte utilisateur ordinaire.
+const MIN_USER_RID: u32 = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -27,6 +31,9 @@ pub enum PolicyError {
 /// domaine), composantes decimales canoniques tenant dans un `u32`, longueur
 /// bornee. Rien d'autre : pas d'espace, de parenthese, de point-virgule ni de
 /// caractere non ASCII, donc aucune injection possible dans le SDDL.
+///
+/// Les comptes Entra ID (`S-1-12-1-...`) sont refuses pour l'instant : decision
+/// reportee aux Taches 4 et 9.
 pub fn validate_sid_string(sid: &str) -> bool {
     if sid.len() > MAX_SID_LEN || !sid.is_ascii() {
         return false;
@@ -35,16 +42,21 @@ pub fn validate_sid_string(sid: &str) -> bool {
         return false;
     };
     let mut count = 0usize;
+    let mut last = 0u32;
     for part in rest.split('-') {
         count += 1;
         let canonical = !part.is_empty()
             && part.bytes().all(|b| b.is_ascii_digit())
             && (part == "0" || !part.starts_with('0'));
-        if !canonical || part.parse::<u32>().is_err() {
-            return false;
+        match part.parse::<u32>() {
+            Ok(v) if canonical => last = v,
+            _ => return false,
         }
     }
-    count == 4
+    // RID d'utilisateur (>= 1000) : refuse les RID de groupes (512 Admins de
+    // domaine, 513 "None" = tous les comptes locaux, 514...) et le compte
+    // integre 500, qui ne sont pas "l'utilisateur de l'app".
+    count == 4 && last >= MIN_USER_RID
 }
 
 /// `O:LSD:P(A;;0xF001F;;;LS)(A;;0x20007;;;<SID>)...` : proprietaire
@@ -102,8 +114,14 @@ mod tests {
     #[test]
     fn sid_validation_rejects_injection() {
         assert!(validate_sid_string(SID));
-        assert!(validate_sid_string("S-1-5-21-1-2-3-500"));
-        assert!(validate_sid_string("S-1-5-21-0-0-0-0"));
+        for rid in ["500", "512", "513", "514", "999", "0"] {
+            assert!(
+                !validate_sid_string(&format!("S-1-5-21-1-2-3-{rid}")),
+                "{rid}"
+            );
+        }
+        assert!(validate_sid_string("S-1-5-21-1-2-3-1000"));
+        assert!(validate_sid_string("S-1-5-21-0-0-0-1000"));
         let long_ok_prefix = format!("S-1-5-21-1-2-3-{}", "1".repeat(10_000));
         let bad = [
             "S-1-5-21-1)(A;;GA;;;WD",
