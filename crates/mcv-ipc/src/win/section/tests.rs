@@ -812,3 +812,76 @@ fn real_pc_global_section_created_by_local_service_is_accepted() {
     let section = open_section_verified(&name, &me).unwrap();
     assert_eq!(section.words().len(), section_len() / 8);
 }
+
+// ------------------------------------- verrou d'ecrivain : objet etranger
+
+fn lock_name(name: &str) -> String {
+    format!("{name}-w")
+}
+
+/// Cree un mutex hostile sous le nom du verrou de `name`.
+fn hostile_mutex(name: &str, descriptor: &str) -> OwnedHandle {
+    let sd = security_descriptor(descriptor).unwrap();
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr(),
+        bInheritHandle: BOOL(0),
+    };
+    let wide_name = wide(&lock_name(name));
+    // SAFETY: descripteur valide vivant via `sd`, nom UTF-16 termine par NUL.
+    let handle =
+        unsafe { CreateMutexW(Some(&attributes), false, PCWSTR(wide_name.as_ptr())) }.unwrap();
+    OwnedHandle::new(handle)
+}
+
+#[test]
+fn squatted_writer_lock_with_foreign_dacl_is_refused_not_busy() {
+    let _g = serial();
+    let me = me();
+    let name = unique_name();
+    // Meme proprietaire, mais "Everyone" en plus : pas notre objet.
+    let _squatter = hostile_mutex(
+        &name,
+        &format!("O:{me}D:P(A;;0x1F0001;;;{me})(A;;0x1F0001;;;WD)"),
+    );
+    let result = WriterLock::acquire(Namespace::Local, &name, &me);
+    assert_eq!(result.err(), Some(SectionError::UnexpectedAcl));
+    // DACL differente sans "Everyone" : masque reduit.
+    let name = unique_name();
+    let _squatter = hostile_mutex(&name, &format!("O:{me}D:P(A;;0x120001;;;{me})"));
+    let result = WriterLock::acquire(Namespace::Local, &name, &me);
+    assert!(
+        matches!(
+            result,
+            Err(SectionError::UnexpectedAcl | SectionError::Denied)
+        ),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn squatted_writer_lock_with_foreign_owner_is_refused_not_busy() {
+    let _g = serial();
+    let me = me();
+    let name = unique_name();
+    let _squatter = hostile_mutex(&name, &format!("O:{me}D:P(A;;0x1F0001;;;{me})"));
+    // Le test ne peut pas fabriquer un autre proprietaire : on attend
+    // LocalService, ce que l'objet du test n'est pas.
+    let expected = Expected::new(LS, &[(&me, LOCK_MASK)]).unwrap();
+    let sddl = format!("O:{me}D:P(A;;0x1F0001;;;{me})");
+    let result = WriterLock::acquire_checked(Namespace::Local, &name, &sddl, &expected);
+    assert_eq!(result.err(), Some(SectionError::WrongOwner));
+}
+
+#[test]
+fn own_existing_writer_lock_is_still_reported_busy() {
+    let _g = serial();
+    let me = me();
+    let name = unique_name();
+    let _first = WriterLock::acquire(Namespace::Local, &name, &me).unwrap();
+    assert_eq!(
+        WriterLock::acquire(Namespace::Local, &name, &me).err(),
+        Some(SectionError::WriterBusy)
+    );
+}

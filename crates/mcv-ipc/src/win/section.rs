@@ -467,7 +467,8 @@ pub fn open_section_verified(name: &str, user_sid: &str) -> Result<Section, Sect
 /// l'ecrivain avec une DACL reservee a son utilisateur. On ne l'acquiert pas :
 /// c'est son EXISTENCE qui marque l'ecrivain, il disparait avec le dernier
 /// handle, donc avec le processus (crash compris), sans abandon ni thread
-/// proprietaire. Un second createur voit `ERROR_ALREADY_EXISTS`.
+/// proprietaire. Un second createur voit `ERROR_ALREADY_EXISTS`, ce qui n'est cru qu'apres
+/// verification du proprietaire et de la DACL de l'objet existant.
 struct WriterLock {
     _handle: OwnedHandle,
 }
@@ -484,7 +485,23 @@ impl WriterLock {
         {
             return Err(SectionError::InvalidSid);
         }
-        let sd = security_descriptor(&format!("D:P(A;;{LOCK_MASK:#X};;;{user_sid})"))?;
+        let sddl = format!("O:{user_sid}D:P(A;;{LOCK_MASK:#X};;;{user_sid})");
+        let expected = Expected::new(user_sid, &[(user_sid, LOCK_MASK)])?;
+        Self::acquire_checked(ns, name, &sddl, &expected)
+    }
+
+    /// Cree ou ouvre le mutex, puis verifie TOUJOURS proprietaire et DACL
+    /// exacts (comme pour la section) AVANT de conclure : `ERROR_ALREADY_EXISTS`
+    /// seul ne prouve rien (un tiers a pu creer le nom en premier). Un objet
+    /// etranger donne `WrongOwner`/`UnexpectedAcl`/`Denied`, jamais `WriterBusy`.
+    fn acquire_checked(
+        ns: Namespace,
+        name: &str,
+        sddl: &str,
+        expected: &Expected,
+    ) -> Result<Self, SectionError> {
+        validate_name(ns, name)?;
+        let sd = security_descriptor(sddl)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd.as_ptr(),
@@ -497,6 +514,7 @@ impl WriterLock {
         let result = unsafe { CreateMutexW(Some(&attributes), false, PCWSTR(lock_name.as_ptr())) };
         let already = last_error() == ERROR_ALREADY_EXISTS.0;
         let handle = OwnedHandle::new(result.map_err(|e| SectionError::from_windows(&e))?);
+        verify_handle(handle.raw(), expected)?;
         if already {
             // `handle` est ferme ici : on n'a rien acquis, l'autre ecrivain garde le sien.
             return Err(SectionError::WriterBusy);
