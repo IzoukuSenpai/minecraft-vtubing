@@ -3,11 +3,17 @@
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 use crate::{decode_skin_png, validate_username, Skin, SkinError, SkinModel, MAX_SKIN_BYTES};
 use directories::BaseDirs;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Cache de skins sur disque (`<pseudo>.png` et `<pseudo>.model`).
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Cache de skins sur disque (`skin_<pseudo>.png` et `skin_<pseudo>.model`).
+///
+/// Le prefixe `skin_` evite les noms de peripheriques reserves de Windows
+/// (`con`, `nul`, `aux`, `com1`...).
 pub struct SkinCache {
     dir: PathBuf,
 }
@@ -19,9 +25,14 @@ fn io_err(e: std::io::Error) -> SkinError {
 /// Ecriture atomique : fichier temporaire dans le meme dossier, puis renommage.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SkinError> {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let result = File::create(&tmp)
+    // create_new : n'ouvre jamais un fichier ou lien deja present a ce chemin.
+    let result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
         .and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
@@ -56,35 +67,38 @@ impl SkinCache {
         Some(base.data_local_dir().join("MinecraftVTubing").join("skins"))
     }
 
-    /// Chemin de base (sans extension) pour un pseudo valide, en minuscules.
-    fn stem(&self, name: &str) -> Result<PathBuf, SkinError> {
+    /// Chemin d'un fichier du cache pour un pseudo valide (minuscules, prefixe `skin_`).
+    fn path(&self, name: &str, ext: &str) -> Result<PathBuf, SkinError> {
         validate_username(name)?;
-        Ok(self.dir.join(name.to_ascii_lowercase()))
+        Ok(self
+            .dir
+            .join(format!("skin_{}.{ext}", name.to_ascii_lowercase())))
     }
 
     /// Charge un skin du cache. Tout probleme (absent, corrompu, trop gros) donne `None`.
     pub fn load(&self, name: &str) -> Option<Skin> {
-        let stem = self.stem(name).ok()?;
-        let png = read_bounded(&stem.with_extension("png"))?;
-        let model = read_bounded(&stem.with_extension("model")).and_then(|b| match b.as_slice() {
-            b"slim" => Some(SkinModel::Slim),
-            b"classic" => Some(SkinModel::Classic),
-            _ => None,
-        });
-        decode_skin_png(&png, model).ok()
+        let png = read_bounded(&self.path(name, "png").ok()?)?;
+        let model = match read_bounded(&self.path(name, "model").ok()?)?.as_slice() {
+            b"slim" => SkinModel::Slim,
+            b"classic" => SkinModel::Classic,
+            _ => return None,
+        };
+        decode_skin_png(&png, Some(model)).ok()
     }
 
     /// Enregistre un skin. Le PNG est verifie avant toute ecriture.
     pub fn store(&self, name: &str, png: &[u8], model: SkinModel) -> Result<(), SkinError> {
-        let stem = self.stem(name)?;
+        let png_path = self.path(name, "png")?;
+        let model_path = self.path(name, "model")?;
         decode_skin_png(png, Some(model))?;
         fs::create_dir_all(&self.dir).map_err(io_err)?;
         let model_text: &[u8] = match model {
             SkinModel::Slim => b"slim",
             SkinModel::Classic => b"classic",
         };
-        write_atomic(&stem.with_extension("png"), png)?;
-        write_atomic(&stem.with_extension("model"), model_text)
+        // Modele d'abord : un PNG present n'est jamais associe a un modele absent.
+        write_atomic(&model_path, model_text)?;
+        write_atomic(&png_path, png)
     }
 }
 
@@ -141,7 +155,7 @@ mod tests {
         cache
             .store("Izouku", &png([1, 2, 3, 255]), SkinModel::Classic)
             .unwrap();
-        std::fs::write(dir.path().join("izouku.png"), b"definitely not a png").unwrap();
+        std::fs::write(dir.path().join("skin_izouku.png"), b"definitely not a png").unwrap();
         assert!(cache.load("Izouku").is_none());
     }
 
@@ -166,9 +180,41 @@ mod tests {
     }
 
     #[test]
-    fn default_dir_ends_with_app_folder() {
-        if let Some(d) = SkinCache::default_dir() {
-            assert!(d.ends_with("MinecraftVTubing/skins"));
+    fn load_without_model_file_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SkinCache::new(dir.path().to_path_buf());
+        cache
+            .store("Izouku", &png([1, 2, 3, 255]), SkinModel::Classic)
+            .unwrap();
+        assert!(cache.load("Izouku").is_some());
+        std::fs::write(dir.path().join("skin_izouku.model"), b"garbage").unwrap();
+        assert!(cache.load("Izouku").is_none());
+        std::fs::remove_file(dir.path().join("skin_izouku.model")).unwrap();
+        assert!(cache.load("Izouku").is_none());
+    }
+
+    #[test]
+    fn reserved_device_names_are_stored_as_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SkinCache::new(dir.path().to_path_buf());
+        let bytes = png([4, 5, 6, 255]);
+        let expected = crate::decode_skin_png(&bytes, Some(SkinModel::Classic)).unwrap();
+        for name in ["con", "NUL", "aux", "com1", "lpt1"] {
+            cache.store(name, &bytes, SkinModel::Classic).unwrap();
+            assert_eq!(cache.load(name), Some(expected.clone()), "{name}");
+            let file = dir
+                .path()
+                .join(format!("skin_{}.png", name.to_ascii_lowercase()));
+            assert!(file.is_file(), "{name}");
         }
+    }
+
+    #[test]
+    fn default_dir_ends_with_app_folder() {
+        let Some(d) = SkinCache::default_dir() else {
+            eprintln!("SKIP: BaseDirs indisponible dans cet environnement");
+            return;
+        };
+        assert!(d.ends_with(Path::new("MinecraftVTubing").join("skins")));
     }
 }

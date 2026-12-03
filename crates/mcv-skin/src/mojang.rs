@@ -34,6 +34,8 @@ impl Default for UreqClient {
     fn default() -> Self {
         let config = ureq::Agent::config_builder()
             .https_only(true)
+            // Pas de proxy : HTTPS_PROXY & co ne doivent pas pouvoir derouter le trafic.
+            .proxy(None)
             .max_redirects(0)
             .max_redirects_will_error(false)
             .http_status_as_error(false)
@@ -406,10 +408,45 @@ mod tests {
         }
     }
 
+    fn is_blocked(r: Result<impl std::fmt::Debug, SkinError>) -> bool {
+        matches!(r, Err(SkinError::Network(m)) if m == "blocked url")
+    }
+
+    #[test]
+    fn allow_list_accepts_mojang_hosts() {
+        for url in [
+            "https://api.mojang.com/x",
+            "https://API.MOJANG.COM/x",
+            "https://sessionserver.mojang.com/x",
+            "https://textures.minecraft.net/texture/ab",
+            // Le port par defaut est normalise par la crate `url` : accepte.
+            "https://api.mojang.com:443/x",
+        ] {
+            assert!(check_allowed(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn allow_list_refuses_everything_else() {
+        for url in [
+            "http://api.mojang.com/x",
+            "https://example.com/",
+            "https://api.mojang.com.evil.example/x",
+            "https://api.mojang.com@evil.example/x",
+            "https://user:pw@api.mojang.com/x",
+            "https://api.mojang.com./x",
+            "https://api.mojang.com:8443/x",
+            "ftp://api.mojang.com/x",
+            "not a url",
+        ] {
+            assert!(is_blocked(check_allowed(url)), "{url}");
+        }
+    }
+
     #[test]
     fn client_refuses_http_scheme() {
         let r = UreqClient::default().get("http://api.mojang.com/x");
-        assert!(matches!(r, Err(SkinError::Network(_))));
+        assert!(is_blocked(r), "must be refused by the allow-list");
     }
 
     #[test]
@@ -422,7 +459,7 @@ mod tests {
             "https://api.mojang.com:8443/",
             "garbage",
         ] {
-            assert!(matches!(c.get(url), Err(SkinError::Network(_))), "{url}");
+            assert!(is_blocked(c.get(url)), "{url}");
         }
     }
 
