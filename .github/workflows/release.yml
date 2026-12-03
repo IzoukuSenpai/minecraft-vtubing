@@ -31,10 +31,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # No rust-cache here: a release build must not restore a cache that CI runs can write.
+
+      - name: Require tagged commit on main
+        if: ${{ github.event_name == 'push' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git merge-base --is-ancestor "$env:GITHUB_SHA" origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Tagged commit is not an ancestor of origin/main' }
 
       - name: Resolve version from Cargo
         id: version
@@ -65,9 +74,8 @@ jobs:
         run: |
           $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
+            throw "ISCC.exe not found at '$iscc' (Inno Setup 6 expected preinstalled on windows-latest)"
           }
-          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found' }
 
       - name: Build installer
         shell: pwsh
@@ -109,6 +117,29 @@ jobs:
         with:
           name: installer
           path: dist
+      - name: Verify downloaded files
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          installer="MinecraftVTubing-Setup-${VERSION}.exe"
+          actual="$(ls -A | LC_ALL=C sort)"
+          expected="$(printf '%s
+%s
+' "$installer" "SHA256SUMS.txt" | LC_ALL=C sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "Unexpected artifact content:" >&2
+            echo "$actual" >&2
+            exit 1
+          fi
+          want="$(awk -v f="$installer" '$2 == f { print $1 }' SHA256SUMS.txt)"
+          got="$(sha256sum "$installer" | awk '{ print $1 }')"
+          if [ -z "$want" ] || [ "$want" != "$got" ]; then
+            echo "SHA-256 mismatch for $installer" >&2
+            exit 1
+          fi
       - name: Create release
         shell: bash
         env:
