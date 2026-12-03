@@ -71,7 +71,7 @@ jobs:
 
       # Third-party license notices, shipped next to the app by the installer.
       - name: Install cargo-about
-        run: cargo install cargo-about --locked --version 0.9.3 --features cli
+        run: cargo install cargo-about --locked --version 0.9.3 --features cli --features cli
 
       - name: Generate third-party license notices
         shell: pwsh
