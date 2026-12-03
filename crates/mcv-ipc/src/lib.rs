@@ -1,0 +1,13 @@
+//! Protocole de region partagee entre l'app (ecrivain) et la DLL de camera
+//! virtuelle (lecteur, chargee dans un service Windows).
+//!
+//! Ce crate est la frontiere de securite entre un processus utilisateur et un
+//! service : chaque octet lu dans la region est hostile. Toute la logique
+//! ici est pure (aucun appel Windows) et sans `unsafe`.
+//!
+//! Developped by AzurHOSTS.com and powered by AzurWare.fr.
+
+#![forbid(unsafe_code)]
+
+pub mod ids;
+pub mod layout;
