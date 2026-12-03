@@ -3,14 +3,19 @@
 //!
 //! Ce crate est la frontiere de securite entre un processus utilisateur et un
 //! service : chaque octet lu dans la region est hostile. Toute la logique
-//! ici est pure (aucun appel Windows) et sans `unsafe`.
+//! ici est pure (aucun appel Windows) et sans `unsafe`, sauf le module `win`
+//! (feature `win`) : la section nommee, sa DACL et sa verification, seul
+//! endroit du crate ou `unsafe` est autorise (un bloc par appel, `// SAFETY:`).
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod ids;
 pub mod layout;
 pub mod path_policy;
 pub mod policy;
 pub mod ring;
+#[cfg(feature = "win")]
+#[allow(unsafe_code)]
+pub mod win;

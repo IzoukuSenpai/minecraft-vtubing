@@ -1,6 +1,6 @@
 [package]
 name = "mcv-ipc"
-description = "Region partagee image NV12 entre l'app et la camera virtuelle : en-tete, validation, seqlock, DACL, politique de chemin (AzurHOSTS)"
+description = "Region partagee image NV12 entre l'app et la camera virtuelle : en-tete, validation, seqlock, DACL, politique de chemin, section Windows (AzurHOSTS)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,12 +8,35 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-# Reserve a la Tache 4 (appels Windows). Vide pour l'instant.
-win = []
+# Partie Windows (section nommee, DACL, verification). Active par defaut : le
+# produit est Windows seulement et la CI doit executer ces tests. Un
+# consommateur du protocole pur peut utiliser `default-features = false`.
+default = ["win"]
+win = ["dep:windows"]
 
-[lints]
-workspace = true
+# Ce crate n'herite pas de `[workspace.lints]` : `unsafe_code = "forbid"` ne
+# peut pas etre leve crate par crate. `unsafe` reste interdit partout sauf dans
+# `mod win` (`#![deny(unsafe_code)]` dans lib.rs, `#[allow]` sur `mod win` seul).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+# Chaque bloc `unsafe` : un seul appel/operation, precede d'un `// SAFETY:`.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
 
 [dependencies]
 sha2 = "0.10.9"
 thiserror = "2.0.21"
+
+[dependencies.windows]
+version = "=0.101.0"
+optional = true
+default-features = false
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+]
