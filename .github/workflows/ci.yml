@@ -21,6 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p mcv-app --features smoke --all-targets -- -D warnings
       - run: cargo test --workspace
         env:
           MCV_PREVIEW_DIR: ${{ runner.temp }}/render-preview
@@ -30,6 +31,22 @@ jobs:
           name: render-preview
           path: ${{ runner.temp }}/render-preview
           if-no-files-found: warn
+      # Test de fumee : la vraie fenetre sur le runner (adaptateur logiciel WARP).
+      # Seul endroit ou la CI contacte Mojang (telechargement du skin par defaut).
+      - name: Build smoke binary
+        run: cargo build -p mcv-app --features smoke
+      - name: Smoke run (window screenshot)
+        timeout-minutes: 3
+        run: cargo run -p mcv-app --features smoke
+        env:
+          MCV_SMOKE_DIR: ${{ runner.temp }}/smoke-window
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-window
+          path: ${{ runner.temp }}/smoke-window
+          if-no-files-found: warn
+      - run: cargo build --release -p mcv-app
 
   deny:
     # cargo-deny-action is a container action: Linux runners only.

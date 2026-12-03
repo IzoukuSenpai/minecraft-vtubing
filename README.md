@@ -4,7 +4,7 @@ Replace your webcam with your Minecraft skin. Minecraft VTubing is a native Rust
 Your webcam image never leaves your machine: only skin downloads use the network.
 Built to be lightweight, secure and open source (MIT).
 
-**Status: work in progress - milestone 1.**
+**Status: Milestone 1 done.**
 
 ## Build
 
@@ -24,7 +24,7 @@ Not an official Minecraft product. Not approved by or associated with Mojang or 
 Remplacez votre webcam par votre skin Minecraft. Minecraft VTubing est une application native Rust pour Windows 11 qui suit votre visage en local et anime votre skin Minecraft en temps réel.
 L'image de votre webcam ne quitte jamais votre machine : seul le téléchargement des skins utilise le réseau.
 
-**État : en cours de développement - jalon 1.**
+**État : jalon 1 terminé.**
 
 Compilation : `cargo run --release`
 
