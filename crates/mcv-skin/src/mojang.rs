@@ -22,6 +22,7 @@ impl Default for UreqClient {
 
 impl HttpGet for UreqClient {
     fn get(&self, _url: &str) -> Result<Option<Vec<u8>>, SkinError> {
+        let _ = self.retries;
         Ok(None)
     }
 }
