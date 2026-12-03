@@ -11,12 +11,12 @@ pub trait HttpGet {
 
 /// Client reel : HTTPS uniquement, hotes Mojang en liste blanche, sans redirection.
 pub struct UreqClient {
-    _private: (),
+    retries: u8,
 }
 
 impl Default for UreqClient {
     fn default() -> Self {
-        UreqClient { _private: () }
+        UreqClient { retries: 1 }
     }
 }
 
