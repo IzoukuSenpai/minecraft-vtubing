@@ -19,7 +19,7 @@
 //!
 //! La structure des objets COM suit le contrat des sources personnalisees du
 //! Frame Server et s'appuie sur VCamSample (MIT) :
-//! Copyright (c) 2024 Simon Mourier. Voir `THIRD-PARTY-LICENSES.html`.
+//! Copyright (c) 2024-2026 Simon Mourier. Voir `THIRD-PARTY-LICENSES.html`.
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 

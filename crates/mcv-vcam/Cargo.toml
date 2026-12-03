@@ -25,8 +25,8 @@ undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 
 [dependencies]
-mcv-ipc = { version = "0.1.0", path = "../mcv-ipc" }
-mcv-nv12 = { version = "0.1.0", path = "../mcv-nv12" }
+mcv-ipc = { version = "0.3.0", path = "../mcv-ipc" }
+mcv-nv12 = { version = "0.3.0", path = "../mcv-nv12" }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.101.0"

@@ -38,6 +38,9 @@ pub struct Smoke {
     adapter: String,
     start: Instant,
     frames: u32,
+    /// Cadence de l'apercu relevee avant la capture (la capture peut suspendre
+    /// l'interface assez longtemps pour que le thread de rendu passe au repos).
+    preview_fps: f32,
     requested: bool,
     result: ScreenshotResult,
 }
@@ -51,13 +54,15 @@ impl Smoke {
             adapter,
             start: Instant::now(),
             frames: 0,
+            preview_fps: 0.0,
             requested: false,
             result: Arc::new(Mutex::new(None)),
         })
     }
 
-    pub fn frame_rendered(&mut self) {
-        self.frames += 1;
+    /// Nombre d'images rendues par le thread de rendu depuis le demarrage.
+    pub fn set_frames(&mut self, frames: u64) {
+        self.frames = u32::try_from(frames).unwrap_or(u32::MAX);
     }
 
     /// A appeler a chaque image : demande la capture, puis ecrit le rapport et ferme.
@@ -68,6 +73,10 @@ impl Smoke {
         fps: f32,
         tracker: &TrackerSnapshot,
     ) {
+        if !self.requested {
+            self.preview_fps = fps;
+        }
+        let fps = self.preview_fps;
         let elapsed = self.start.elapsed();
         let outcome = self.result.lock().ok().and_then(|mut r| r.take());
         if let Some(outcome) = outcome {

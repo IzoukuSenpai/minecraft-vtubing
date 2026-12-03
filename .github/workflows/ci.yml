@@ -20,6 +20,13 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
+      # Garde-fous : `unsafe` confine aux modules de frontiere, DLL sans fichier ni reseau.
+      - name: Guard unsafe boundaries
+        shell: pwsh
+        run: ./scripts/check-unsafe.ps1
+      - name: Guard virtual camera DLL forbidden APIs
+        shell: pwsh
+        run: ./scripts/check-vcam-forbidden-apis.ps1
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p mcv-app --features smoke --all-targets -- -D warnings
       - name: Fetch ONNX Runtime
@@ -67,7 +74,31 @@ jobs:
           name: smoke-window
           path: ${{ runner.temp }}/smoke-window
           if-no-files-found: warn
-      - run: cargo build --release -p mcv-app
+      - run: cargo build --release --locked -p mcv-app -p mcv-vcam -p mcv-vcam-setup
+      # La DLL de release n'exporte que DllGetClassObject et DllCanUnloadNow.
+      - name: Virtual camera DLL exports (release)
+        shell: pwsh
+        run: |
+          $env:MCV_VCAM_DLL = (Resolve-Path target/release/mcv_vcam.dll).Path
+          cargo test -p mcv-vcam --test exports
+          if ($LASTEXITCODE -ne 0) { throw 'unexpected exports in mcv_vcam.dll' }
+
+  # Trace de ce que la CI ne peut pas tester : la camera virtuelle a besoin du
+  # Frame Server et de Media Foundation, absents ou inutilisables sur le runner.
+  vcam-diagnostics:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: Frame Server and Media Foundation presence
+        shell: pwsh
+        run: |
+          sc.exe query FrameServer
+          Write-Host "FrameServer exit code: $LASTEXITCODE"
+          foreach ($dll in 'mfplat.dll', 'mfsensorgroup.dll', 'mf.dll') {
+            $path = Join-Path $env:SystemRoot "System32\$dll"
+            Write-Host "$dll present: $(Test-Path $path)"
+          }
+          exit 0
 
   deny:
     # cargo-deny-action is a container action: Linux runners only.

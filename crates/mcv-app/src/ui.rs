@@ -7,6 +7,7 @@ use crate::i18n::{t, warning_text, Key};
 use crate::settings::{is_safe_local_path, Language, Settings};
 use crate::skin_loader::{ResolvedSkin, SkinSource};
 use crate::tracker::{debug_skeleton, resolve_camera, CameraChoice, TrackerStatus};
+use crate::vcam_ui::{bar_text, VcamAction, VcamPanel};
 use egui::{Color32, Rect};
 use mcv_capture::CameraInfo;
 use mcv_skin::validate_username;
@@ -53,6 +54,8 @@ pub enum UiAction {
     /// Relancer la liste des webcams (hors du thread d'interface).
     RefreshCameras,
     Recenter,
+    /// Camera virtuelle : demarrer, arreter, pause, reglages de confidentialite.
+    Vcam(VcamAction),
 }
 
 /// Coordonnees UV de l'apercu. Le miroir ne concerne que l'apercu : la texture
@@ -193,6 +196,8 @@ impl FpsMeter {
 pub struct AppState {
     pub settings: Settings,
     pub preview_fps: f32,
+    /// Etat affiche de la camera virtuelle (tenu a jour par `app.rs`).
+    pub vcam: VcamPanel,
     tracker_status: TrackerStatus,
     tracker_keypoints: Option<Keypoints>,
     cameras: Vec<CameraInfo>,
@@ -214,6 +219,7 @@ impl AppState {
             username_input: settings.skin_username.clone(),
             settings,
             preview_fps: 0.0,
+            vcam: VcamPanel::default(),
             tracker_status: TrackerStatus::Off,
             tracker_keypoints: None,
             cameras: Vec::new(),
@@ -489,7 +495,7 @@ impl AppState {
                     self.tracking_fps()
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(t(lang, Key::VirtualCameraSoon));
+                    ui.label(bar_text(lang, &self.vcam.status, self.vcam.link));
                 });
             });
         });
@@ -744,6 +750,14 @@ impl AppState {
             .checkbox(&mut self.settings.mirror, t(lang, Key::MirrorCheckbox))
             .changed()
         {
+            self.save.mark_dirty();
+        }
+
+        ui.separator();
+        let (vcam_actions, autostart_changed) =
+            self.vcam.show(ui, lang, &mut self.settings.vcam_autostart);
+        actions.extend(vcam_actions.into_iter().map(UiAction::Vcam));
+        if autostart_changed {
             self.save.mark_dirty();
         }
 

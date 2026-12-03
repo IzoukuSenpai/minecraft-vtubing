@@ -7,7 +7,7 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/IzoukuSenpai/minecraft-vtubing"
 authors = ["AzurHOSTS"]
-version = "0.1.0"
+version = "0.3.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
