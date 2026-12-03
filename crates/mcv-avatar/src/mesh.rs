@@ -226,7 +226,7 @@ fn push_box(mesh: &mut Mesh, spec: &BoxSpec, uv_origin: (f32, f32), inflate: f32
         // -Y (dessous) : bord haut de l'image = avant
         (
             [0.0, -1.0, 0.0],
-            [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]],
+            [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
             bottom,
         ),
     ];
