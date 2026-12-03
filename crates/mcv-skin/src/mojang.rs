@@ -1,7 +1,22 @@
 //! Recuperation d'un skin via l'API Mojang (seul code reseau de l'application).
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
-use crate::{Skin, SkinError};
+use crate::{decode_skin_png, validate_username, Skin, SkinError, SkinModel, MAX_SKIN_BYTES};
+use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT;
+use base64::Engine;
+use serde::Deserialize;
+use std::time::Duration;
+use url::Url;
+
+/// Hotes autorises, exacts. Toute autre destination est refusee.
+const ALLOWED_HOSTS: [&str; 3] = [
+    "api.mojang.com",
+    "sessionserver.mojang.com",
+    "textures.minecraft.net",
+];
+const TEXTURE_HOST: &str = "textures.minecraft.net";
+const TEXTURE_PATH_PREFIX: &str = "/texture/";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Client HTTP minimal, remplacable pour tester sans reseau.
 pub trait HttpGet {
@@ -9,28 +24,180 @@ pub trait HttpGet {
     fn get(&self, url: &str) -> Result<Option<Vec<u8>>, SkinError>;
 }
 
-/// Client reel : HTTPS uniquement, hotes Mojang en liste blanche, sans redirection.
+/// Client reel : HTTPS uniquement, hotes Mojang en liste blanche, sans redirection,
+/// delai global de 10 s, corps limite a `MAX_SKIN_BYTES`.
 pub struct UreqClient {
-    retries: u8,
+    agent: ureq::Agent,
 }
 
 impl Default for UreqClient {
     fn default() -> Self {
-        UreqClient { retries: 1 }
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .build();
+        UreqClient {
+            agent: config.into(),
+        }
+    }
+}
+
+/// Verifie qu'une URL est en HTTPS, sans identifiants, sur le port par defaut
+/// et sur un hote de la liste blanche.
+fn check_allowed(url: &str) -> Result<(), SkinError> {
+    let blocked = || SkinError::Network("blocked url".to_string());
+    let parsed = Url::parse(url).map_err(|_| blocked())?;
+    let host_ok = parsed
+        .host_str()
+        .is_some_and(|h| ALLOWED_HOSTS.contains(&h));
+    let ok = parsed.scheme() == "https"
+        && host_ok
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    if ok {
+        Ok(())
+    } else {
+        Err(blocked())
     }
 }
 
 impl HttpGet for UreqClient {
-    fn get(&self, _url: &str) -> Result<Option<Vec<u8>>, SkinError> {
-        let _ = self.retries;
-        Ok(None)
+    fn get(&self, url: &str) -> Result<Option<Vec<u8>>, SkinError> {
+        check_allowed(url)?;
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|e| SkinError::Network(e.to_string()))?;
+        match response.status().as_u16() {
+            200 => {}
+            204 | 404 => return Ok(None),
+            code => return Err(SkinError::Network(code.to_string())),
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_SKIN_BYTES as u64)
+            .read_to_vec()
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => SkinError::TooLarge,
+                other => SkinError::Network(other.to_string()),
+            })?;
+        Ok(Some(body))
+    }
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Session {
+    properties: Vec<Property>,
+}
+
+#[derive(Deserialize)]
+struct Property {
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct TexturesPayload {
+    textures: TexturesMap,
+}
+
+#[derive(Deserialize)]
+struct TexturesMap {
+    #[serde(rename = "SKIN")]
+    skin: Option<SkinTexture>,
+}
+
+#[derive(Deserialize)]
+struct SkinTexture {
+    url: String,
+    metadata: Option<SkinMetadata>,
+}
+
+#[derive(Deserialize)]
+struct SkinMetadata {
+    model: Option<String>,
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Valide l'URL de texture annoncee par Mojang et renvoie l'URL HTTPS a
+/// utiliser, reconstruite a partir du seul hash (jamais reprise telle quelle).
+fn texture_url(raw: &str) -> Result<String, SkinError> {
+    let url = Url::parse(raw).map_err(|_| SkinError::BadResponse)?;
+    let hash = url
+        .path()
+        .strip_prefix(TEXTURE_PATH_PREFIX)
+        .filter(|h| !h.is_empty() && is_hex(h));
+    let ok = matches!(url.scheme(), "http" | "https")
+        && url.host_str() == Some(TEXTURE_HOST)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    match (ok, hash) {
+        (true, Some(h)) => Ok(format!("https://{TEXTURE_HOST}{TEXTURE_PATH_PREFIX}{h}")),
+        _ => Err(SkinError::BadResponse),
     }
 }
 
 /// Recupere le skin d'un joueur (skin decode, octets PNG d'origine).
 pub fn fetch_by_username(http: &dyn HttpGet, name: &str) -> Result<(Skin, Vec<u8>), SkinError> {
-    let _ = (http, name);
-    Err(SkinError::BadResponse)
+    validate_username(name)?;
+
+    // Etape 1 : pseudo -> UUID.
+    let body = http
+        .get(&format!(
+            "https://api.mojang.com/users/profiles/minecraft/{name}"
+        ))?
+        .ok_or(SkinError::NotFound)?;
+    let profile: Profile = serde_json::from_slice(&body).map_err(|_| SkinError::BadResponse)?;
+    if profile.id.len() != 32 || !is_hex(&profile.id) {
+        return Err(SkinError::BadResponse);
+    }
+
+    // Etape 2 : UUID -> propriete "textures".
+    let body = http
+        .get(&format!(
+            "https://sessionserver.mojang.com/session/minecraft/profile/{}",
+            profile.id
+        ))?
+        .ok_or(SkinError::NotFound)?;
+    let session: Session = serde_json::from_slice(&body).map_err(|_| SkinError::BadResponse)?;
+    let value = session
+        .properties
+        .iter()
+        .find(|p| p.name == "textures")
+        .ok_or(SkinError::BadResponse)?;
+    let decoded = STANDARD_PAD_INDIFFERENT
+        .decode(value.value.as_bytes())
+        .map_err(|_| SkinError::BadResponse)?;
+    let payload: TexturesPayload =
+        serde_json::from_slice(&decoded).map_err(|_| SkinError::BadResponse)?;
+    let texture = payload.textures.skin.ok_or(SkinError::BadResponse)?;
+    let url = texture_url(&texture.url)?;
+    let model = match texture.metadata.and_then(|m| m.model).as_deref() {
+        Some("slim") => SkinModel::Slim,
+        _ => SkinModel::Classic,
+    };
+
+    // Etape 3 : telechargement du PNG.
+    let png = http.get(&url)?.ok_or(SkinError::BadResponse)?;
+    let skin = decode_skin_png(&png, Some(model))?;
+    Ok((skin, png))
 }
 
 #[cfg(test)]

@@ -1,12 +1,48 @@
 //! Cache local des skins.
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
-use crate::{Skin, SkinError, SkinModel};
-use std::path::PathBuf;
+use crate::{decode_skin_png, validate_username, Skin, SkinError, SkinModel, MAX_SKIN_BYTES};
+use directories::BaseDirs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 /// Cache de skins sur disque (`<pseudo>.png` et `<pseudo>.model`).
 pub struct SkinCache {
     dir: PathBuf,
+}
+
+fn io_err(e: std::io::Error) -> SkinError {
+    SkinError::Io(e.to_string())
+}
+
+/// Ecriture atomique : fichier temporaire dans le meme dossier, puis renommage.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SkinError> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(io_err)
+}
+
+/// Lit un fichier ordinaire (ni lien, ni dossier) de `MAX_SKIN_BYTES` au plus.
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SKIN_BYTES as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_SKIN_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() <= MAX_SKIN_BYTES).then_some(buf)
 }
 
 impl SkinCache {
@@ -16,17 +52,39 @@ impl SkinCache {
 
     /// `%LOCALAPPDATA%\MinecraftVTubing\skins`.
     pub fn default_dir() -> Option<PathBuf> {
-        None
+        let base = BaseDirs::new()?;
+        Some(base.data_local_dir().join("MinecraftVTubing").join("skins"))
     }
 
+    /// Chemin de base (sans extension) pour un pseudo valide, en minuscules.
+    fn stem(&self, name: &str) -> Result<PathBuf, SkinError> {
+        validate_username(name)?;
+        Ok(self.dir.join(name.to_ascii_lowercase()))
+    }
+
+    /// Charge un skin du cache. Tout probleme (absent, corrompu, trop gros) donne `None`.
     pub fn load(&self, name: &str) -> Option<Skin> {
-        let _ = (&self.dir, name);
-        None
+        let stem = self.stem(name).ok()?;
+        let png = read_bounded(&stem.with_extension("png"))?;
+        let model = read_bounded(&stem.with_extension("model")).and_then(|b| match b.as_slice() {
+            b"slim" => Some(SkinModel::Slim),
+            b"classic" => Some(SkinModel::Classic),
+            _ => None,
+        });
+        decode_skin_png(&png, model).ok()
     }
 
+    /// Enregistre un skin. Le PNG est verifie avant toute ecriture.
     pub fn store(&self, name: &str, png: &[u8], model: SkinModel) -> Result<(), SkinError> {
-        let _ = (name, png, model);
-        Ok(())
+        let stem = self.stem(name)?;
+        decode_skin_png(png, Some(model))?;
+        fs::create_dir_all(&self.dir).map_err(io_err)?;
+        let model_text: &[u8] = match model {
+            SkinModel::Slim => b"slim",
+            SkinModel::Classic => b"classic",
+        };
+        write_atomic(&stem.with_extension("png"), png)?;
+        write_atomic(&stem.with_extension("model"), model_text)
     }
 }
 
