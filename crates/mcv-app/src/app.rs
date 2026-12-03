@@ -4,7 +4,10 @@
 use crate::i18n::{t, Key};
 use crate::settings::{is_safe_local_path, Settings};
 use crate::skin_loader::{read_file_limited, spawn_load_file, spawn_resolve, SkinMessage};
-use crate::tracker::{TrackerConfig, TrackerHandle, TrackerSnapshot};
+use crate::tracker::{
+    resolve_camera, CameraChoice, SlotState, TrackerConfig, TrackerHandle, TrackerSlot,
+    TrackerSnapshot, TrackerStatus,
+};
 use crate::ui::{AppState, FpsMeter, FrameLimiter, SkinRequest, UiAction};
 use eframe::egui_wgpu::{self, wgpu};
 use mcv_capture::CameraInfo;
@@ -70,6 +73,23 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Demarre le suivi (la vraie webcam, ou la source synthetique du test de fumee).
+fn spawn_tracker(
+    config: TrackerConfig,
+    dll_dir: &Path,
+    ctx: &egui::Context,
+    smoke_mode: bool,
+) -> TrackerHandle {
+    #[cfg(feature = "smoke")]
+    {
+        if smoke_mode {
+            return TrackerHandle::spawn_smoke(config, dll_dir.to_path_buf(), ctx.clone());
+        }
+    }
+    let _ = smoke_mode;
+    TrackerHandle::spawn(config, dll_dir.to_path_buf(), ctx.clone())
+}
+
 /// Liste les webcams dans un thread : l'enumeration Media Foundation peut etre lente.
 fn spawn_camera_list(ctx: egui::Context) -> Receiver<Vec<CameraInfo>> {
     let (tx, rx) = mpsc::channel();
@@ -117,8 +137,12 @@ pub struct McvApp {
     skin_rx: Option<Receiver<SkinMessage>>,
     background_rx: Option<Receiver<BackgroundMessage>>,
     camera_rx: Option<Receiver<Vec<CameraInfo>>>,
-    tracker: Option<TrackerHandle>,
+    slot: TrackerSlot,
     tracker_config: Option<TrackerConfig>,
+    /// La premiere enumeration des webcams est terminee.
+    cameras_known: bool,
+    /// Test de fumee : pas d'enumeration, source synthetique, suivi active d'office.
+    smoke_mode: bool,
     snapshot: TrackerSnapshot,
     dll_dir: PathBuf,
     settings_path: Option<PathBuf>,
@@ -159,8 +183,10 @@ impl McvApp {
             skin_rx: None,
             background_rx: None,
             camera_rx: None,
-            tracker: None,
+            slot: TrackerSlot::default(),
             tracker_config: None,
+            cameras_known: false,
+            smoke_mode: false,
             snapshot: TrackerSnapshot::off(),
             dll_dir: exe_dir(),
             settings_path,
@@ -178,6 +204,14 @@ impl McvApp {
         let list_cameras = true;
         if list_cameras {
             app.camera_rx = Some(spawn_camera_list(cc.egui_ctx.clone()));
+        }
+        #[cfg(feature = "smoke")]
+        {
+            if app.smoke.is_some() {
+                // Le suivi est desactive par defaut : le test de fumee l'active explicitement.
+                app.state.settings.tracking_enabled = true;
+                app.smoke_mode = true;
+            }
         }
 
         let request = app.state.startup_skin_request();
@@ -312,49 +346,85 @@ impl McvApp {
                 Ok(cameras) => {
                     self.state.set_cameras(cameras);
                     self.camera_rx = None;
+                    self.cameras_known = true;
                 }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.camera_rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.camera_rx = None;
+                    self.cameras_known = true;
+                }
             }
         }
+        self.state.set_cameras_loading(self.camera_rx.is_some());
     }
 
-    /// Demarre ou arrete le suivi selon le reglage, transmet les reglages au thread et
-    /// recupere la derniere pose. La webcam est liberee des que le suivi est desactive.
+    /// Demarre ou arrete le suivi, transmet les reglages au thread et recupere la derniere
+    /// pose. Le suivi ne demarre que sur demande explicite (reglage), seulement quand la
+    /// webcam memorisee est retrouvee par son nom (jamais une autre a sa place), et jamais
+    /// tant que l'arret precedent n'est pas termine. La webcam est liberee des la
+    /// desactivation (des que le pilote rend la main).
     fn sync_tracker(&mut self, ctx: &egui::Context) {
-        let config = tracker_config(&self.state.settings);
-        if self.state.settings.tracking_enabled {
-            if self.tracker.is_none() {
-                self.tracker = Some(self.spawn_tracker(config, ctx));
-                self.tracker_config = Some(config);
+        let enabled = self.state.settings.tracking_enabled;
+        let list_known = self.cameras_known || self.smoke_mode;
+        let choice = if self.smoke_mode {
+            Some(CameraChoice::Index(self.state.settings.camera_index))
+        } else if list_known {
+            Some(resolve_camera(
+                self.state.cameras(),
+                self.state.settings.camera_index,
+                self.state.settings.camera_name.as_deref(),
+            ))
+        } else {
+            None
+        };
+        let mut config = tracker_config(&self.state.settings);
+        if let Some(CameraChoice::Index(index)) = choice {
+            config.camera_index = index;
+            // Le nom prime : indice et nom des reglages suivent la webcam retrouvee.
+            let name = self
+                .state
+                .cameras()
+                .iter()
+                .find(|c| c.index == index)
+                .map(|c| c.name.clone());
+            if let (Some(name), false) = (name, self.smoke_mode) {
+                self.state.adopt_camera(index, &name);
             }
-        } else if let Some(tracker) = self.tracker.take() {
-            // Arret sans attendre la fin de la lecture en cours de la webcam.
-            tracker.stop_in_background();
-            self.tracker_config = None;
         }
-        match &self.tracker {
+        let wanted = enabled && matches!(choice, Some(CameraChoice::Index(_)));
+
+        let (dll_dir, smoke_mode) = (&self.dll_dir, self.smoke_mode);
+        let slot_state = self
+            .slot
+            .sync(wanted, || spawn_tracker(config, dll_dir, ctx, smoke_mode));
+
+        match self.slot.active() {
             Some(tracker) => {
                 if self.tracker_config != Some(config) {
                     tracker.set_config(config);
-                    self.tracker_config = Some(config);
                 }
+                self.tracker_config = Some(config);
                 self.snapshot = tracker.snapshot();
             }
-            None => self.snapshot = TrackerSnapshot::off(),
-        }
-        self.state
-            .set_tracker(self.snapshot.status, self.snapshot.keypoints);
-    }
-
-    fn spawn_tracker(&self, config: TrackerConfig, ctx: &egui::Context) -> TrackerHandle {
-        #[cfg(feature = "smoke")]
-        {
-            if self.smoke.is_some() {
-                return TrackerHandle::spawn_smoke(config, self.dll_dir.clone(), ctx.clone());
+            None => {
+                self.tracker_config = None;
+                self.snapshot = TrackerSnapshot::off();
             }
         }
-        TrackerHandle::spawn(config, self.dll_dir.clone(), ctx.clone())
+        let status = if slot_state == SlotState::Stopping {
+            TrackerStatus::Stopping
+        } else if !enabled {
+            TrackerStatus::Off
+        } else if !list_known {
+            TrackerStatus::Starting
+        } else if choice == Some(CameraChoice::NotFound) {
+            TrackerStatus::CameraNotFound
+        } else {
+            self.snapshot.status
+        };
+        self.snapshot.status = status;
+        self.state
+            .set_tracker(self.snapshot.status, self.snapshot.keypoints);
     }
 
     fn handle(&mut self, action: UiAction, ctx: &egui::Context) {
@@ -387,10 +457,13 @@ impl McvApp {
                 self.state.background_reset();
             }
             UiAction::RefreshCameras => {
-                self.camera_rx = Some(spawn_camera_list(ctx.clone()));
+                // Une seule enumeration a la fois.
+                if self.camera_rx.is_none() {
+                    self.camera_rx = Some(spawn_camera_list(ctx.clone()));
+                }
             }
             UiAction::Recenter => {
-                if let Some(tracker) = &self.tracker {
+                if let Some(tracker) = self.slot.active() {
                     tracker.recenter();
                 }
             }
@@ -470,7 +543,7 @@ impl eframe::App for McvApp {
 
     fn on_exit(&mut self) {
         // Libere la webcam avant de quitter (attente bornee a 2 s).
-        drop(self.tracker.take());
+        self.slot.shutdown();
         if let Some(settings) = self.state.save_flush() {
             self.write_settings(&settings);
         }

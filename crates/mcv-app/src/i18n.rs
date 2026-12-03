@@ -66,12 +66,17 @@ pub enum Key {
     StatusConfidence,
     StatusFpsUnit,
     TrackingFpsPrefix,
+    TrackingPrivacy,
+    StatusStopping,
+    StatusCameraNotFound,
+    StatusInferenceError,
+    CameraSearching,
 }
 
 impl Key {
     /// Toutes les cles (utilise par les tests de couverture des textes).
     #[cfg(test)]
-    pub const ALL: [Key; 60] = [
+    pub const ALL: [Key; 65] = [
         Key::SkinHeader,
         Key::UsernameLabel,
         Key::LoadButton,
@@ -132,6 +137,11 @@ impl Key {
         Key::StatusConfidence,
         Key::StatusFpsUnit,
         Key::TrackingFpsPrefix,
+        Key::TrackingPrivacy,
+        Key::StatusStopping,
+        Key::StatusCameraNotFound,
+        Key::StatusInferenceError,
+        Key::CameraSearching,
     ];
 }
 
@@ -207,6 +217,11 @@ fn fr(key: Key) -> &'static str {
         Key::StatusConfidence => "confiance",
         Key::StatusFpsUnit => "i/s",
         Key::TrackingFpsPrefix => "Suivi :",
+        Key::TrackingPrivacy => "L'image de la webcam est analysée sur ce PC : jamais enregistrée ni envoyée.",
+        Key::StatusStopping => "Arrêt du suivi...",
+        Key::StatusCameraNotFound => "Webcam introuvable : choisissez-en une",
+        Key::StatusInferenceError => "Erreur du moteur de suivi",
+        Key::CameraSearching => "Recherche...",
     }
 }
 
@@ -274,6 +289,11 @@ fn en(key: Key) -> &'static str {
         Key::StatusConfidence => "confidence",
         Key::StatusFpsUnit => "fps",
         Key::TrackingFpsPrefix => "Tracking:",
+        Key::TrackingPrivacy => "The webcam image is analysed on this PC: never saved or sent.",
+        Key::StatusStopping => "Stopping tracking...",
+        Key::StatusCameraNotFound => "Webcam not found: pick one",
+        Key::StatusInferenceError => "Tracking engine error",
+        Key::CameraSearching => "Searching...",
     }
 }
 

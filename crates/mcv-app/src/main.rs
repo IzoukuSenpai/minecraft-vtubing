@@ -4,6 +4,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// La feature `smoke` remplace la webcam par une source synthetique : jamais en release.
+#[cfg(all(feature = "smoke", not(debug_assertions)))]
+compile_error!("la feature `smoke` n'est autorisee qu'en build debug");
+
 mod app;
 mod i18n;
 mod settings;

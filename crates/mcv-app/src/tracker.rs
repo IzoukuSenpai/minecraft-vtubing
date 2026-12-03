@@ -11,7 +11,7 @@
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 use mcv_avatar::{ArmPose, Pose};
-use mcv_capture::{Camera, CaptureError};
+use mcv_capture::{Camera, CameraInfo, CaptureError};
 use mcv_tracking::{
     Calibrator, Keypoints, PoseEstimator, PoseFilter, RgbFrame, Solver, TrackingError, LEFT_ELBOW,
     LEFT_HIP, LEFT_SHOULDER, LEFT_WRIST, MIN_SCORE, RIGHT_ELBOW, RIGHT_HIP, RIGHT_SHOULDER,
@@ -35,6 +35,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const QUEUED_READ: Duration = Duration::from_millis(4);
 /// Images en file jetees au plus par tour (on traite toujours la plus recente).
 const MAX_DRAIN: u32 = 3;
+/// Echecs d'inference consecutifs au-dela desquels une erreur est affichee.
+const MAX_ESTIMATE_FAILURES: u32 = 30;
 /// Fenetre de mesure des compteurs.
 const STATS_WINDOW: Duration = Duration::from_secs(1);
 
@@ -53,6 +55,12 @@ pub enum TrackerStatus {
     NoCamera,
     CameraUnavailable,
     RuntimeUnavailable,
+    /// La webcam memorisee (par son nom) n'est plus dans la liste : on attend un choix.
+    CameraNotFound,
+    /// L'inference echoue de facon persistante (modele ou session cassee).
+    InferenceError,
+    /// Le thread precedent n'a pas fini de s'arreter (lecture bloquee dans le pilote).
+    Stopping,
 }
 
 impl TrackerStatus {
@@ -66,6 +74,9 @@ impl TrackerStatus {
             TrackerStatus::NoCamera => "NoCamera",
             TrackerStatus::CameraUnavailable => "CameraUnavailable",
             TrackerStatus::RuntimeUnavailable => "RuntimeUnavailable",
+            TrackerStatus::CameraNotFound => "CameraNotFound",
+            TrackerStatus::InferenceError => "InferenceError",
+            TrackerStatus::Stopping => "Stopping",
         }
     }
 }
@@ -120,7 +131,7 @@ impl Clock for SystemClock {
 
 type OpenFn = Box<dyn FnMut(u32) -> Result<Box<dyn FrameSource>, CaptureError> + Send>;
 type EstimatorFn = Box<dyn FnOnce() -> Result<Box<dyn Estimator>, TrackingError> + Send>;
-type NotifyFn = Box<dyn Fn() + Send>;
+type NotifyFn = Arc<dyn Fn() + Send + Sync>;
 
 struct CameraSource(Camera);
 
@@ -215,6 +226,7 @@ struct Core {
     estimator_factory: Option<EstimatorFn>,
     estimator: Option<Box<dyn Estimator>>,
     runtime_failed: bool,
+    est_failures: u32,
     source: Option<Box<dyn FrameSource>>,
     config: TrackerConfig,
     next_open: Option<Instant>,
@@ -251,6 +263,7 @@ impl Core {
             estimator_factory: Some(estimator_factory),
             estimator: None,
             runtime_failed: false,
+            est_failures: 0,
             source: None,
             config,
             next_open: None,
@@ -280,16 +293,23 @@ impl Core {
             return IDLE_WAIT;
         }
 
+        if self.shared.stop.load(Ordering::Relaxed) {
+            return Duration::ZERO;
+        }
+
         if self.source.is_none() {
             if let Some(due) = self.next_open.filter(|due| now < *due) {
                 self.lose(now);
                 self.publish();
-                return due
-                    .saturating_duration_since(now)
-                    .min(FRAME_INTERVAL)
-                    .max(Duration::from_millis(1));
+                return self.backoff_wait(now, due);
             }
-            match (self.open)(self.config.camera_index) {
+            let opened = (self.open)(self.config.camera_index);
+            // Arret demande pendant l'ouverture : la webcam est liberee tout de suite.
+            if self.shared.stop.load(Ordering::Relaxed) {
+                drop(opened);
+                return Duration::ZERO;
+            }
+            match opened {
                 Ok(source) => {
                     self.source = Some(source);
                     self.next_open = None;
@@ -301,10 +321,11 @@ impl Core {
                         CaptureError::NoCamera => TrackerStatus::NoCamera,
                         _ => TrackerStatus::CameraUnavailable,
                     };
-                    self.next_open = Some(now + RETRY_INTERVAL);
+                    let due = now + RETRY_INTERVAL;
+                    self.next_open = Some(due);
                     self.lose(now);
                     self.publish();
-                    return FRAME_INTERVAL;
+                    return self.backoff_wait(now, due);
                 }
             }
         }
@@ -314,6 +335,18 @@ impl Core {
         }
         let tick_start = now;
         self.process_frame(tick_start)
+    }
+
+    /// Attente avant la prochaine tentative d'ouverture : tant que la pose revient au neutre,
+    /// des tours a 30 Hz ; ensuite on dort jusqu'a l'echeance (pas de reveils a vie).
+    fn backoff_wait(&self, now: Instant, due: Instant) -> Duration {
+        let until_due = due.saturating_duration_since(now);
+        let wait = if self.pose == Pose::NEUTRAL {
+            until_due
+        } else {
+            until_due.min(FRAME_INTERVAL)
+        };
+        wait.max(Duration::from_millis(1))
     }
 
     fn apply_control(&mut self) {
@@ -407,6 +440,12 @@ impl Core {
             (Some(estimator), Ok(frame)) => estimator.estimate(&frame).ok(),
             _ => None,
         };
+        // Une erreur d'inference isole = image perdue ; persistante = erreur affichee.
+        self.est_failures = if detected.is_some() {
+            0
+        } else {
+            self.est_failures.saturating_add(1)
+        };
         let now = self.clock.now();
         let infer_ms = now.saturating_duration_since(infer_start).as_secs_f32() * 1000.0;
 
@@ -425,11 +464,15 @@ impl Core {
         self.stats.frames += 1;
         self.stats.infer_ms += infer_ms;
         let (capture_fps, fps, inference_ms) = self.stats.current(now);
-        self.status = TrackerStatus::Running {
-            fps,
-            capture_fps,
-            inference_ms,
-            confidence,
+        self.status = if self.est_failures >= MAX_ESTIMATE_FAILURES {
+            TrackerStatus::InferenceError
+        } else {
+            TrackerStatus::Running {
+                fps,
+                capture_fps,
+                inference_ms,
+                confidence,
+            }
         };
         self.publish();
 
@@ -503,6 +546,10 @@ fn run(mut core: Core) {
     let shared = Arc::clone(&core.shared);
     while !shared.stop.load(Ordering::Relaxed) {
         let wait = core.step();
+        if core.runtime_failed {
+            // Moteur indisponible : rien d'autre a faire (decocher puis recocher relance).
+            break;
+        }
         sleep_checking_stop(&shared, wait);
     }
     // `core` est detruit ici : la webcam est liberee par le thread qui l'a ouverte.
@@ -526,7 +573,7 @@ impl TrackerHandle {
             Box::new(move || {
                 PoseEstimator::new(&dll_dir).map(|e| Box::new(e) as Box<dyn Estimator>)
             }),
-            Box::new(move || ctx.request_repaint()),
+            Arc::new(move || ctx.request_repaint()),
         )
     }
 
@@ -543,7 +590,7 @@ impl TrackerHandle {
                 PoseEstimator::new(&dll_dir)
                     .map(|e| Box::new(smoke_source::RaisedArm(e)) as Box<dyn Estimator>)
             }),
-            Box::new(move || ctx.request_repaint()),
+            Arc::new(move || ctx.request_repaint()),
         )
     }
 
@@ -566,6 +613,7 @@ impl TrackerHandle {
             stop: AtomicBool::new(false),
         });
         let failure = Arc::clone(&shared);
+        let failure_notify = Arc::clone(&notify);
         let core_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("tracking".to_string())
@@ -587,6 +635,7 @@ impl TrackerHandle {
                         status: TrackerStatus::RuntimeUnavailable,
                         ..TrackerSnapshot::off()
                     };
+                    failure_notify();
                 }
             });
         let thread = match thread {
@@ -613,19 +662,70 @@ impl TrackerHandle {
         lock(&self.shared.control).recenter = true;
     }
 
-    /// Arret sans jamais figer l'appelant : le `Drop` (attente bornee) tourne sur un thread
-    /// a part, la webcam est liberee des que la lecture en cours rend la main.
-    pub fn stop_in_background(self) {
+    /// Demande l'arret sans attendre : le thread rend la webcam des que sa lecture en cours
+    /// rend la main. Voir `is_finished`.
+    pub fn request_stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        let cell = Arc::new(Mutex::new(Some(self)));
-        let moved = Arc::clone(&cell);
-        let spawned = std::thread::Builder::new()
-            .name("tracking-stop".to_string())
-            .spawn(move || drop(lock(&moved).take()));
-        if spawned.is_err() {
-            // Pas de thread disponible : arret sur place (attente bornee a 2 s).
-            drop(lock(&cell).take());
+    }
+
+    /// Vrai quand le thread est termine (webcam liberee) ou n'a jamais pu demarrer.
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
+/// Cycle de vie du suivi : au plus un thread actif et un seul en cours d'arret. Un nouveau
+/// thread n'est lance qu'une fois l'ancien termine, pour qu'un pilote fige ne fasse jamais
+/// s'empiler des threads bloques (ni ouvrir la webcam deux fois).
+#[derive(Default)]
+pub struct TrackerSlot {
+    active: Option<TrackerHandle>,
+    stopping: Option<TrackerHandle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    Idle,
+    Running,
+    Stopping,
+}
+
+impl TrackerSlot {
+    /// `wanted` : le suivi doit tourner. `spawn` n'est appele que s'il faut demarrer.
+    pub fn sync(&mut self, wanted: bool, spawn: impl FnOnce() -> TrackerHandle) -> SlotState {
+        if self
+            .stopping
+            .as_ref()
+            .is_some_and(TrackerHandle::is_finished)
+        {
+            self.stopping = None;
         }
+        if !wanted {
+            if let Some(handle) = self.active.take() {
+                handle.request_stop();
+                // `active` n'existe que si `stopping` etait vide au lancement : jamais deux.
+                self.stopping = Some(handle);
+            }
+        } else if self.active.is_none() && self.stopping.is_none() {
+            self.active = Some(spawn());
+        }
+        if self.stopping.is_some() {
+            SlotState::Stopping
+        } else if self.active.is_some() {
+            SlotState::Running
+        } else {
+            SlotState::Idle
+        }
+    }
+
+    pub fn active(&self) -> Option<&TrackerHandle> {
+        self.active.as_ref()
+    }
+
+    /// Fermeture de l'application : arret avec attente bornee (2 s par thread).
+    pub fn shutdown(&mut self) {
+        drop(self.active.take());
+        drop(self.stopping.take());
     }
 }
 
@@ -646,6 +746,30 @@ impl Drop for TrackerHandle {
             let _ = thread.join();
         }
     }
+}
+
+// ---- Choix de la webcam ------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraChoice {
+    Index(u32),
+    NotFound,
+}
+
+/// Retrouve la webcam memorisee dans la liste : le nom prime sur l'indice (l'ordre peut
+/// changer apres un rebranchement). Si le nom n'est plus dans la liste, on n'ouvre RIEN :
+/// jamais une autre webcam a la place. Sans nom memorise (reglages anciens), l'indice sert.
+pub fn resolve_camera(cameras: &[CameraInfo], index: u32, name: Option<&str>) -> CameraChoice {
+    let Some(name) = name else {
+        return CameraChoice::Index(index);
+    };
+    if cameras.iter().any(|c| c.index == index && c.name == name) {
+        return CameraChoice::Index(index);
+    }
+    cameras
+        .iter()
+        .find(|c| c.name == name)
+        .map_or(CameraChoice::NotFound, |c| CameraChoice::Index(c.index))
 }
 
 // ---- Vue debug ---------------------------------------------------------------
@@ -811,6 +935,7 @@ mod tests {
         counter: u8,
         fail: Arc<AtomicBool>,
         released: Arc<AtomicBool>,
+        drops: Arc<AtomicU32>,
     }
 
     impl FrameSource for FakeSource {
@@ -837,6 +962,7 @@ mod tests {
     impl Drop for FakeSource {
         fn drop(&mut self) {
             self.released.store(true, Ordering::Relaxed);
+            self.drops.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -868,6 +994,7 @@ mod tests {
         queued: Arc<AtomicU32>,
         camera_fails: Arc<AtomicBool>,
         released: Arc<AtomicBool>,
+        drops: Arc<AtomicU32>,
         seen: Arc<Mutex<Vec<u8>>>,
         est_fails: Arc<AtomicBool>,
         notified: Arc<AtomicU32>,
@@ -876,6 +1003,7 @@ mod tests {
     struct RigOptions {
         open_error: Option<fn() -> CaptureError>,
         runtime_error: bool,
+        stop_during_open: bool,
         output: Keypoints,
         infer: Duration,
     }
@@ -885,6 +1013,7 @@ mod tests {
             RigOptions {
                 open_error: None,
                 runtime_error: false,
+                stop_during_open: false,
                 output: seated(false),
                 infer: Duration::from_millis(5),
             }
@@ -906,6 +1035,7 @@ mod tests {
         let queued = Arc::new(AtomicU32::new(0));
         let camera_fails = Arc::new(AtomicBool::new(false));
         let released = Arc::new(AtomicBool::new(false));
+        let drops = Arc::new(AtomicU32::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let est_fails = Arc::new(AtomicBool::new(false));
         let notified = Arc::new(AtomicU32::new(0));
@@ -914,6 +1044,8 @@ mod tests {
             let (clock, opens, times) = (clock.clone(), opens.clone(), open_times.clone());
             let (queued, fail, released) = (queued.clone(), camera_fails.clone(), released.clone());
             let error = options.open_error;
+            let (drops, shared, stop_during_open) =
+                (drops.clone(), shared.clone(), options.stop_during_open);
             Box::new(move |_| {
                 opens.fetch_add(1, Ordering::Relaxed);
                 times.lock().unwrap().push(clock.now());
@@ -921,12 +1053,16 @@ mod tests {
                     return Err(make());
                 }
                 released.store(false, Ordering::Relaxed);
+                if stop_during_open {
+                    shared.stop.store(true, Ordering::Relaxed);
+                }
                 Ok(Box::new(FakeSource {
                     clock: clock.clone(),
                     queued: queued.clone(),
                     counter: 0,
                     fail: fail.clone(),
                     released: released.clone(),
+                    drops: drops.clone(),
                 }) as Box<dyn FrameSource>)
             })
         };
@@ -953,7 +1089,7 @@ mod tests {
             CONFIG,
             open,
             factory,
-            Box::new(move || {
+            Arc::new(move || {
                 count.fetch_add(1, Ordering::Relaxed);
             }),
         );
@@ -966,6 +1102,7 @@ mod tests {
             queued,
             camera_fails,
             released,
+            drops,
             seen,
             est_fails,
             notified,
@@ -1120,9 +1257,8 @@ mod tests {
         rig.run(120);
         let snapshot = rig.snapshot();
         assert!(snapshot.keypoints.is_none());
-        assert!(
-            matches!(snapshot.status, TrackerStatus::Running { confidence, .. } if confidence == 0.0)
-        );
+        // Des echecs persistants sont signales (et la pose revient quand meme au neutre).
+        assert_eq!(snapshot.status, TrackerStatus::InferenceError);
         let arm = snapshot.pose.right_arm;
         assert!(arm.pitch.abs() < 0.05 && arm.elbow.abs() < 0.05, "{arm:?}");
     }
@@ -1172,6 +1308,11 @@ mod tests {
         lock(&rig.shared.control).config.camera_index = 2;
         rig.run(30);
         assert_eq!(rig.opens.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            rig.drops.load(Ordering::Relaxed),
+            1,
+            "l'ancienne webcam est liberee"
+        );
         assert!(matches!(
             rig.snapshot().status,
             TrackerStatus::Running { .. }
@@ -1216,6 +1357,7 @@ mod tests {
                     counter: 0,
                     fail: Arc::new(AtomicBool::new(false)),
                     released: released.clone(),
+                    drops: Arc::new(AtomicU32::new(0)),
                 }) as Box<dyn FrameSource>)
             }),
             Box::new(|| {
@@ -1227,7 +1369,7 @@ mod tests {
                     fail: Arc::new(AtomicBool::new(false)),
                 }) as Box<dyn Estimator>)
             }),
-            Box::new(|| {}),
+            Arc::new(|| {}),
         )
     }
 
@@ -1236,7 +1378,7 @@ mod tests {
         let released = Arc::new(AtomicBool::new(false));
         let handle = real_handle(false, released.clone());
         // Laisse tourner un peu : la webcam est ouverte puis lue.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !matches!(handle.snapshot().status, TrackerStatus::Running { .. }) {
             assert!(Instant::now() < deadline, "le suivi ne demarre pas");
             std::thread::sleep(Duration::from_millis(5));
@@ -1263,21 +1405,277 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    /// Source bloquee (pilote fige) tant que `gate` n'est pas ouverte.
+    struct BlockingSource {
+        gate: Arc<AtomicBool>,
+        drops: Arc<AtomicU32>,
+    }
+
+    impl FrameSource for BlockingSource {
+        fn read(&mut self, buf: &mut Vec<u8>) -> Result<(u32, u32), CaptureError> {
+            while !self.gate.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            buf.clear();
+            buf.resize(8 * 8 * 3, 0);
+            std::thread::sleep(Duration::from_millis(5));
+            Ok((8, 8))
+        }
+    }
+
+    impl Drop for BlockingSource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct PanickingSource;
+
+    impl FrameSource for PanickingSource {
+        fn read(&mut self, _: &mut Vec<u8>) -> Result<(u32, u32), CaptureError> {
+            panic!("pilote en panne (test)");
+        }
+    }
+
+    type Opener = Box<dyn FnMut(u32) -> Result<Box<dyn FrameSource>, CaptureError> + Send>;
+
+    fn handle_with(open: Opener, notified: Arc<AtomicU32>) -> TrackerHandle {
+        TrackerHandle::spawn_with(
+            CONFIG,
+            Box::new(SystemClock),
+            open,
+            Box::new(|| {
+                Ok(Box::new(FakeEstimator {
+                    clock: FakeClock::new(),
+                    infer: Duration::ZERO,
+                    output: seated(false),
+                    seen: Arc::new(Mutex::new(Vec::new())),
+                    fail: Arc::new(AtomicBool::new(false)),
+                }) as Box<dyn Estimator>)
+            }),
+            Arc::new(move || {
+                notified.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+    }
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !condition() {
+            assert!(Instant::now() < deadline, "delai depasse : {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
-    fn stop_in_background_returns_immediately_and_releases_the_camera() {
-        let released = Arc::new(AtomicBool::new(false));
-        let handle = real_handle(false, released.clone());
-        while !matches!(handle.snapshot().status, TrackerStatus::Running { .. }) {
-            std::thread::sleep(Duration::from_millis(5));
+    fn slot_never_stacks_threads_behind_a_stuck_driver() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let drops = Arc::new(AtomicU32::new(0));
+        let spawns = Arc::new(AtomicU32::new(0));
+        let make = || {
+            spawns.fetch_add(1, Ordering::Relaxed);
+            let (gate, drops) = (gate.clone(), drops.clone());
+            handle_with(
+                Box::new(move |_| {
+                    Ok(Box::new(BlockingSource {
+                        gate: gate.clone(),
+                        drops: drops.clone(),
+                    }) as Box<dyn FrameSource>)
+                }),
+                Arc::new(AtomicU32::new(0)),
+            )
+        };
+        let mut slot = TrackerSlot::default();
+        assert_eq!(slot.sync(false, make), SlotState::Idle);
+        assert_eq!(spawns.load(Ordering::Relaxed), 0);
+        assert_eq!(slot.sync(true, make), SlotState::Running);
+        // Le thread est maintenant (ou sera) bloque dans la lecture : on desactive.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(slot.sync(false, make), SlotState::Stopping);
+        // Rebasculer dix fois : aucun nouveau thread tant que l'ancien n'a pas fini.
+        for _ in 0..10 {
+            assert_eq!(slot.sync(true, make), SlotState::Stopping);
+            assert_eq!(slot.sync(false, make), SlotState::Stopping);
         }
+        assert_eq!(spawns.load(Ordering::Relaxed), 1, "un seul thread cree");
+        assert!(slot.active().is_none());
+        // Le pilote se debloque : le thread s'arrete, la webcam est liberee, le suivi repart.
+        gate.store(true, Ordering::Relaxed);
+        wait_until("arret du thread bloque", || {
+            slot.sync(false, make) == SlotState::Idle
+        });
+        assert_eq!(drops.load(Ordering::Relaxed), 1, "webcam liberee");
+        assert_eq!(slot.sync(true, make), SlotState::Running);
+        assert_eq!(spawns.load(Ordering::Relaxed), 2);
+        slot.shutdown();
+    }
+
+    #[test]
+    fn request_stop_returns_at_once_and_finishes_when_the_read_returns() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let drops = Arc::new(AtomicU32::new(0));
+        let (g, d) = (gate.clone(), drops.clone());
+        let handle = handle_with(
+            Box::new(move |_| {
+                Ok(Box::new(BlockingSource {
+                    gate: g.clone(),
+                    drops: d.clone(),
+                }) as Box<dyn FrameSource>)
+            }),
+            Arc::new(AtomicU32::new(0)),
+        );
+        std::thread::sleep(Duration::from_millis(50));
         let start = Instant::now();
-        handle.stop_in_background();
-        assert!(start.elapsed() < Duration::from_millis(100));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !released.load(Ordering::Relaxed) {
-            assert!(Instant::now() < deadline, "webcam non liberee");
-            std::thread::sleep(Duration::from_millis(5));
+        handle.request_stop();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(!handle.is_finished(), "lecture bloquee");
+        gate.store(true, Ordering::Relaxed);
+        wait_until("fin du thread", || handle.is_finished());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn drop_detaches_after_two_seconds_when_the_read_is_stuck() {
+        struct Sleepy;
+        impl FrameSource for Sleepy {
+            fn read(&mut self, buf: &mut Vec<u8>) -> Result<(u32, u32), CaptureError> {
+                std::thread::sleep(Duration::from_millis(3500));
+                buf.clear();
+                buf.resize(8 * 8 * 3, 0);
+                Ok((8, 8))
+            }
         }
+        let handle = handle_with(
+            Box::new(|_| Ok(Box::new(Sleepy) as Box<dyn FrameSource>)),
+            Arc::new(AtomicU32::new(0)),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        drop(handle);
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(1900) && waited < Duration::from_millis(3300),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_panic_in_the_thread_publishes_an_error_and_wakes_the_ui() {
+        let notified = Arc::new(AtomicU32::new(0));
+        let handle = handle_with(
+            Box::new(|_| Ok(Box::new(PanickingSource) as Box<dyn FrameSource>)),
+            notified.clone(),
+        );
+        wait_until("statut apres panique", || {
+            handle.snapshot().status == TrackerStatus::RuntimeUnavailable
+        });
+        assert_eq!(handle.snapshot().pose, Pose::NEUTRAL);
+        assert!(notified.load(Ordering::Relaxed) > 0, "l'UI est reveillee");
+        wait_until("thread termine", || handle.is_finished());
+        let start = Instant::now();
+        drop(handle);
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn runtime_failure_ends_the_thread() {
+        let handle = TrackerHandle::spawn_with(
+            CONFIG,
+            Box::new(SystemClock),
+            Box::new(|_| Err(CaptureError::NoCamera)),
+            Box::new(|| Err(TrackingError::RuntimeMissing)),
+            Arc::new(|| {}),
+        );
+        wait_until("moteur indisponible", || {
+            handle.snapshot().status == TrackerStatus::RuntimeUnavailable && handle.is_finished()
+        });
+    }
+
+    #[test]
+    fn persistent_estimate_failures_show_an_error_and_recover() {
+        let mut rig = make_rig(RigOptions::default());
+        rig.run(10);
+        assert!(matches!(
+            rig.snapshot().status,
+            TrackerStatus::Running { .. }
+        ));
+        rig.est_fails.store(true, Ordering::Relaxed);
+        rig.run(10);
+        assert!(
+            matches!(rig.snapshot().status, TrackerStatus::Running { .. }),
+            "quelques images perdues ne sont pas une erreur"
+        );
+        rig.run(60);
+        assert_eq!(rig.snapshot().status, TrackerStatus::InferenceError);
+        rig.est_fails.store(false, Ordering::Relaxed);
+        rig.run(3);
+        assert!(matches!(
+            rig.snapshot().status,
+            TrackerStatus::Running { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_camera_does_not_wake_the_thread_for_ever() {
+        let mut rig = make_rig(RigOptions {
+            open_error: Some(camera_error),
+            ..RigOptions::default()
+        });
+        let start = rig.clock.now();
+        let mut steps = 0;
+        while rig.clock.now() < start + Duration::from_secs(60) {
+            rig.run(1);
+            steps += 1;
+        }
+        // ~35 tours le temps que la pose revienne au neutre, puis un par tentative (30).
+        assert!(steps < 100, "{steps} reveils en 60 s");
+    }
+
+    #[test]
+    fn stop_is_checked_before_and_after_opening_the_camera() {
+        let mut rig = make_rig(RigOptions::default());
+        rig.shared.stop.store(true, Ordering::Relaxed);
+        assert_eq!(rig.core.step(), Duration::ZERO);
+        assert_eq!(rig.opens.load(Ordering::Relaxed), 0, "avant l'ouverture");
+
+        let mut rig = make_rig(RigOptions {
+            stop_during_open: true,
+            ..RigOptions::default()
+        });
+        assert_eq!(rig.core.step(), Duration::ZERO);
+        assert_eq!(rig.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(rig.drops.load(Ordering::Relaxed), 1, "webcam liberee");
+        assert!(rig.core.source.is_none());
+    }
+
+    #[test]
+    fn camera_is_found_by_name_never_replaced_by_another() {
+        let cam = |index: u32, name: &str| CameraInfo {
+            index,
+            name: name.to_string(),
+        };
+        let list = [cam(0, "Integree"), cam(1, "Logitech C920")];
+        // Sans nom memorise (reglages anciens) : l'indice.
+        assert_eq!(resolve_camera(&list, 1, None), CameraChoice::Index(1));
+        // Nom et indice concordent.
+        assert_eq!(
+            resolve_camera(&list, 1, Some("Logitech C920")),
+            CameraChoice::Index(1)
+        );
+        // L'ordre a change : le nom gagne.
+        assert_eq!(
+            resolve_camera(&list, 0, Some("Logitech C920")),
+            CameraChoice::Index(1)
+        );
+        // La webcam memorisee a disparu : rien n'est ouvert, meme si l'indice existe.
+        assert_eq!(
+            resolve_camera(&list, 1, Some("Autre webcam")),
+            CameraChoice::NotFound
+        );
+        assert_eq!(
+            resolve_camera(&[], 0, Some("Integree")),
+            CameraChoice::NotFound
+        );
     }
 
     #[test]
@@ -1343,7 +1741,7 @@ mod tests {
             Box::new(SystemClock),
             Box::new(|_| Ok(Box::new(Gray) as Box<dyn FrameSource>)),
             Box::new(move || PoseEstimator::new(&dir).map(|e| Box::new(e) as Box<dyn Estimator>)),
-            Box::new(|| {}),
+            Arc::new(|| {}),
         );
         let status = wait_and_print(&handle, 6, "synthetic");
         let TrackerStatus::Running { inference_ms, .. } = status else {
@@ -1358,7 +1756,11 @@ mod tests {
     #[ignore]
     fn e2e_real_webcam_steady_state() {
         let handle = TrackerHandle::spawn(CONFIG, ort_dir(), egui::Context::default());
-        let status = wait_and_print(&handle, 10, "webcam");
+        let seconds = std::env::var("MCV_E2E_SECONDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+        let status = wait_and_print(&handle, seconds, "webcam");
         eprintln!("webcam final {status:?} pose {:?}", handle.snapshot().pose);
     }
 

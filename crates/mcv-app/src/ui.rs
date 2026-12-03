@@ -6,7 +6,7 @@
 use crate::i18n::{t, warning_text, Key};
 use crate::settings::{is_safe_local_path, Language, Settings};
 use crate::skin_loader::{ResolvedSkin, SkinSource};
-use crate::tracker::{debug_skeleton, TrackerStatus};
+use crate::tracker::{debug_skeleton, resolve_camera, CameraChoice, TrackerStatus};
 use egui::{Color32, Rect};
 use mcv_capture::CameraInfo;
 use mcv_skin::validate_username;
@@ -196,6 +196,7 @@ pub struct AppState {
     tracker_status: TrackerStatus,
     tracker_keypoints: Option<Keypoints>,
     cameras: Vec<CameraInfo>,
+    cameras_loading: bool,
     debug_view: bool,
     username_input: String,
     skin_source: Option<SkinSource>,
@@ -216,6 +217,7 @@ impl AppState {
             tracker_status: TrackerStatus::Off,
             tracker_keypoints: None,
             cameras: Vec::new(),
+            cameras_loading: true,
             debug_view: false,
             skin_source: None,
             skin_warning: None,
@@ -370,6 +372,26 @@ impl AppState {
         self.cameras = cameras;
     }
 
+    pub fn cameras(&self) -> &[CameraInfo] {
+        &self.cameras
+    }
+
+    /// Une enumeration des webcams est en cours (le combo affiche "Recherche...").
+    pub fn set_cameras_loading(&mut self, loading: bool) {
+        self.cameras_loading = loading;
+    }
+
+    /// La webcam memorisee est retrouvee (par son nom) : on garde indice et nom a jour, sans
+    /// jamais en choisir une autre. Les reglages ne sont reecrits que s'ils changent.
+    pub fn adopt_camera(&mut self, index: u32, name: &str) {
+        if self.settings.camera_index != index || self.settings.camera_name.as_deref() != Some(name)
+        {
+            self.settings.camera_index = index;
+            self.settings.camera_name = Some(name.to_string());
+            self.save.mark_dirty();
+        }
+    }
+
     /// Images traitees par seconde par le suivi (0 hors fonctionnement).
     pub fn tracking_fps(&self) -> f32 {
         match self.tracker_status {
@@ -516,33 +538,43 @@ impl AppState {
         {
             self.save.mark_dirty();
         }
+        ui.label(egui::RichText::new(t(lang, Key::TrackingPrivacy)).small());
 
         ui.label(t(lang, Key::CameraLabel));
         ui.horizontal(|ui| {
             let current = self.settings.camera_index;
-            let selected = self
-                .cameras
-                .iter()
-                .find(|c| c.index == current)
-                .map_or_else(
-                    || {
-                        if self.cameras.is_empty() {
-                            t(lang, Key::StatusNoCamera).to_string()
-                        } else {
-                            format!("{} {current}", t(lang, Key::CameraName))
-                        }
-                    },
-                    |c| c.name.clone(),
-                );
+            let remembered = self.settings.camera_name.as_deref();
+            let shown = match resolve_camera(&self.cameras, current, remembered) {
+                CameraChoice::Index(index) => self
+                    .cameras
+                    .iter()
+                    .find(|c| c.index == index)
+                    .map(|c| (index, c.name.clone())),
+                CameraChoice::NotFound => None,
+            };
+            let selected = match &shown {
+                Some((_, name)) => name.clone(),
+                None if self.cameras_loading && self.cameras.is_empty() => {
+                    t(lang, Key::CameraSearching).to_string()
+                }
+                None if self.cameras.is_empty() => t(lang, Key::StatusNoCamera).to_string(),
+                None => remembered.map_or_else(
+                    || format!("{} {current}", t(lang, Key::CameraName)),
+                    str::to_string,
+                ),
+            };
+            let shown_index = shown.map(|(index, _)| index);
             egui::ComboBox::from_id_salt("camera")
                 .selected_text(selected)
                 .width(150.0)
                 .truncate()
                 .show_ui(ui, |ui| {
                     for camera in &self.cameras {
-                        let is_current = camera.index == current;
+                        let is_current = Some(camera.index) == shown_index;
                         if ui.selectable_label(is_current, &camera.name).clicked() && !is_current {
+                            // Choix explicite de l'utilisateur : indice et nom memorises.
                             self.settings.camera_index = camera.index;
+                            self.settings.camera_name = Some(camera.name.clone());
                             self.save.mark_dirty();
                         }
                     }
@@ -759,6 +791,9 @@ pub fn tracker_status_text(lang: Language, status: &TrackerStatus) -> String {
         TrackerStatus::NoCamera => t(lang, Key::StatusNoCamera).to_string(),
         TrackerStatus::CameraUnavailable => t(lang, Key::StatusCameraUnavailable).to_string(),
         TrackerStatus::RuntimeUnavailable => t(lang, Key::StatusRuntimeUnavailable).to_string(),
+        TrackerStatus::CameraNotFound => t(lang, Key::StatusCameraNotFound).to_string(),
+        TrackerStatus::InferenceError => t(lang, Key::StatusInferenceError).to_string(),
+        TrackerStatus::Stopping => t(lang, Key::StatusStopping).to_string(),
         TrackerStatus::Running {
             fps,
             capture_fps,
@@ -766,8 +801,13 @@ pub fn tracker_status_text(lang: Language, status: &TrackerStatus) -> String {
             confidence,
         } => {
             let unit = t(lang, Key::StatusFpsUnit);
+            // Ponctuation propre a chaque langue (espace avant ":" et "%" en francais).
+            let (colon, percent) = match lang {
+                Language::Fr => (" :", " %"),
+                Language::En => (":", "%"),
+            };
             format!(
-                "{} : {} {fps:.0} {unit}, {} {capture_fps:.0} {unit}\n{} {inference_ms:.1} ms, {} {:.0} %",
+                "{}{colon} {} {fps:.0} {unit}, {} {capture_fps:.0} {unit}\n{} {inference_ms:.1} ms, {} {:.0}{percent}",
                 t(lang, Key::StatusRunning),
                 t(lang, Key::StatusTracking),
                 t(lang, Key::StatusCapture),
@@ -856,6 +896,9 @@ mod tests {
             TrackerStatus::NoCamera,
             TrackerStatus::CameraUnavailable,
             TrackerStatus::RuntimeUnavailable,
+            TrackerStatus::CameraNotFound,
+            TrackerStatus::InferenceError,
+            TrackerStatus::Stopping,
         ];
         for language in [Language::Fr, Language::En] {
             for status in statuses {
@@ -903,6 +946,20 @@ mod tests {
         assert!(text.contains("30 i/s"), "{text}");
         assert!(text.contains("11.2 ms"), "{text}");
         assert!(text.contains("83 %"), "{text}");
+        let english = tracker_status_text(
+            Language::En,
+            &TrackerStatus::Running {
+                fps: 29.7,
+                capture_fps: 30.2,
+                inference_ms: 11.24,
+                confidence: 0.83,
+            },
+        );
+        assert!(english.starts_with("Running: tracking 30 fps"), "{english}");
+        assert!(
+            english.contains("83%") && !english.contains(" %"),
+            "{english}"
+        );
         assert_eq!(
             tracker_status_text(Language::Fr, &TrackerStatus::NoCamera),
             "Aucune webcam détectée"

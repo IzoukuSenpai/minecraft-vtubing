@@ -35,8 +35,12 @@ pub struct Settings {
     pub fps: u32,
     pub language: Language,
     /// Suivi du corps par la webcam (la webcam n'est ouverte que si vrai).
+    /// Faux par defaut : la webcam ne s'ouvre jamais sans action explicite de l'utilisateur
+    /// (fichier absent, illisible ou issu de la v0.1.0 compris).
     pub tracking_enabled: bool,
     pub camera_index: u32,
+    /// Nom de la webcam choisie : l'indice seul peut changer apres un rebranchement.
+    pub camera_name: Option<String>,
     /// 0.0 (reactif) a 1.0 (tres lisse).
     pub smoothing: f32,
     pub track_head: bool,
@@ -60,8 +64,9 @@ impl Default for Settings {
             output_height: DEFAULT_RESOLUTION.1,
             fps: DEFAULT_FPS,
             language: Language::Fr,
-            tracking_enabled: true,
+            tracking_enabled: false,
             camera_index: 0,
+            camera_name: None,
             smoothing: DEFAULT_SMOOTHING,
             track_head: true,
             track_arms: true,
@@ -140,6 +145,11 @@ impl Settings {
         if self.camera_index > MAX_CAMERA_INDEX {
             self.camera_index = 0;
         }
+        self.camera_name = self
+            .camera_name
+            .take()
+            .map(|name| mcv_capture::sanitize_name(&name))
+            .filter(|name| !name.is_empty());
         for path in [&mut self.skin_file, &mut self.background] {
             if path.as_deref().is_some_and(|p| !is_safe_local_path(p)) {
                 *path = None;
@@ -220,10 +230,49 @@ mod tests {
         assert_eq!((s.output_width, s.output_height), (1280, 720));
         assert_eq!(s.fps, 30);
         assert_eq!(s.language, Language::Fr);
-        assert!(s.tracking_enabled);
+        assert!(!s.tracking_enabled, "la webcam ne s'ouvre jamais d'office");
+        assert_eq!(s.camera_name, None);
         assert_eq!(s.camera_index, 0);
         assert_eq!(s.smoothing, 0.5);
         assert!(s.track_head && s.track_arms);
+    }
+
+    #[test]
+    fn tracking_is_off_without_an_explicit_choice() {
+        // Aucun fichier.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Settings::load(&dir.path().join("absent.toml")).tracking_enabled);
+        // Fichier de la v0.1.0 : pas de champ de suivi.
+        let (_dir, path) = settings_file(
+            b"skin_username = \"Notch\"\nmirror = false\noutput_width = 1280\noutput_height = 720\nfps = 30\nlanguage = \"En\"\n",
+        );
+        let s = Settings::load(&path);
+        assert_eq!(s.skin_username, "Notch");
+        assert!(!s.tracking_enabled);
+        // Fichier corrompu.
+        let (_dir, path) = settings_file(b"{{{{ tracking_enabled = true");
+        assert!(!Settings::load(&path).tracking_enabled);
+        // Un choix explicite est conserve.
+        let (_dir, path) = settings_file(b"tracking_enabled = true\n");
+        assert!(Settings::load(&path).tracking_enabled);
+    }
+
+    #[test]
+    fn camera_name_is_sanitized() {
+        let named = |name: &str| {
+            Settings {
+                camera_name: Some(name.to_string()),
+                ..Settings::default()
+            }
+            .sanitized()
+            .camera_name
+        };
+        assert_eq!(
+            named("  Ma webcam \u{202e}\n"),
+            Some("Ma webcam".to_string())
+        );
+        assert_eq!(named(" \u{200b} "), None);
+        assert_eq!(named(&"x".repeat(500)).unwrap().chars().count(), 128);
     }
 
     #[test]
@@ -279,8 +328,9 @@ camera_index = 99999
             output_height: 1080,
             fps: 60,
             language: Language::En,
-            tracking_enabled: false,
+            tracking_enabled: true,
             camera_index: 2,
+            camera_name: Some("HD Webcam C920".to_string()),
             smoothing: 0.8,
             track_head: false,
             track_arms: false,
