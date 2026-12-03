@@ -2,10 +2,21 @@
 //!
 //! La `onnxruntime.dll` n'est jamais cherchee par le chemin de recherche Windows : seul le chemin
 //! absolu `dossier/onnxruntime.dll` est utilise, apres verification de son SHA-256.
+//!
+//! Invariants de securite :
+//! - Aucun appel a `ort` ne doit avoir lieu avant `load_runtime` : sans initialisation prealable,
+//!   `ort` chargerait la DLL par son simple nom, via le chemin de recherche Windows. Tout passe donc
+//!   par `load_runtime` (voir `PoseEstimator::new`) et `ort` reste une dependance privee du crate.
+//! - Le dossier de l'exe est la frontiere de confiance : seule `onnxruntime.dll` est verifiee par
+//!   hash ; ses propres dependances (runtime VC, DLL systeme) sont resolues par Windows avec la
+//!   recherche par defaut. Pas de `SetDefaultDllDirectories` ici (le crate interdit `unsafe`).
+//! - Le dossier doit etre un chemin local absolu (lecteur `C:` ou `\\?\C:`) : les chemins relatifs
+//!   et reseau (UNC) sont refuses. La DLL doit etre un fichier ordinaire : lien symbolique,
+//!   jonction ou autre point d'analyse sont refuses.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
@@ -13,6 +24,12 @@ use sha2::{Digest, Sha256};
 pub const ORT_DLL_NAME: &str = "onnxruntime.dll";
 /// Empreinte de la DLL epinglee (`dll_sha256` de `third_party/onnxruntime.lock`).
 pub const ORT_DLL_SHA256: &str = "348c3d29d6995eee37e3451825eaddb7ea7400be3afda6ca2286b12bc775f042";
+
+/// `FILE_SHARE_READ` (winnt.h). Seul ce partage est accorde : sans `FILE_SHARE_WRITE` ni
+/// `FILE_SHARE_DELETE`, personne ne peut modifier, supprimer ni renommer la DLL (ni ses dossiers
+/// parents) tant que le fichier est ouvert, donc entre la verification et le chargement.
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 1;
 
 /// Taille maximale lue pour la DLL (la vraie fait environ 20 Mio).
 const MAX_DLL_BYTES: u64 = 64 * 1024 * 1024;
@@ -33,6 +50,28 @@ pub enum TrackingError {
     BadFrame,
 }
 
+/// Vrai pour tout prefixe autre qu'un lecteur local : UNC (reseau), peripherique, etc.
+fn is_network_path(dir: &Path) -> bool {
+    match dir.components().next() {
+        Some(Component::Prefix(p)) => {
+            !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_: &std::fs::Metadata) -> bool {
+    false
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -46,19 +85,25 @@ static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) fn load_runtime(
     dll_dir: &Path,
 ) -> Result<&'static ort::environment::Environment, TrackingError> {
-    if !dll_dir.is_absolute() {
+    if !dll_dir.is_absolute() || is_network_path(dll_dir) {
         return Err(TrackingError::RuntimeLoad);
     }
     let path = dll_dir.join(ORT_DLL_NAME);
+
+    // Fichier ordinaire uniquement : ni lien symbolique, ni jonction, ni autre point d'analyse.
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() && !is_reparse_point(&m) => {}
+        Ok(_) => return Err(TrackingError::RuntimeTampered),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(TrackingError::RuntimeMissing),
+        Err(_) => return Err(TrackingError::RuntimeLoad),
+    }
 
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ seul : personne ne peut modifier ni remplacer le fichier tant que
-        // `file` est ouvert, donc entre la verification et le chargement.
-        options.share_mode(1);
+        options.share_mode(FILE_SHARE_READ);
     }
     let file = match options.open(&path) {
         Ok(f) => f,
@@ -151,6 +196,36 @@ mod tests {
         let d = temp_dir("dirdll");
         std::fs::create_dir_all(d.join(ORT_DLL_NAME)).unwrap();
         assert!(load_runtime(&d).is_err());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_unc_dirs() {
+        let unc = Path::new(r"\\server\share\ort");
+        assert!(is_network_path(unc));
+        assert!(is_network_path(Path::new(r"\\?\UNC\server\share\ort")));
+        assert!(!is_network_path(Path::new(r"C:\ort")));
+        assert!(!is_network_path(Path::new(r"\\?\C:\ort")));
+        assert!(matches!(load_runtime(unc), Err(TrackingError::RuntimeLoad)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_symlinked_dll() {
+        let d = temp_dir("symlink");
+        let target = d.join("real.bin");
+        std::fs::write(&target, vec![1u8; 16]).unwrap();
+        // Sans privilege de creation de lien symbolique, il n'y a rien a verifier.
+        if std::os::windows::fs::symlink_file(&target, d.join(ORT_DLL_NAME)).is_err() {
+            eprintln!("symlink creation not permitted: skipping");
+            std::fs::remove_dir_all(d).ok();
+            return;
+        }
+        assert!(matches!(
+            load_runtime(&d),
+            Err(TrackingError::RuntimeTampered)
+        ));
         std::fs::remove_dir_all(d).ok();
     }
 

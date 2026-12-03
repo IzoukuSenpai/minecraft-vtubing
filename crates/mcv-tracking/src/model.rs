@@ -95,12 +95,12 @@ impl Letterbox {
     }
 }
 
-/// Echantillon bilineaire : deux indices source et le poids du second.
+/// Echantillon bilineaire en virgule fixe : deux indices source et le poids du second (0..=256).
 #[derive(Clone, Copy)]
 struct Tap {
     i0: u32,
     i1: u32,
-    w1: f32,
+    w1: u32,
 }
 
 fn taps(dst_len: u32, off: f32, scale: f32, src_len: u32) -> Vec<Tap> {
@@ -111,7 +111,7 @@ fn taps(dst_len: u32, off: f32, scale: f32, src_len: u32) -> Vec<Tap> {
             Tap {
                 i0,
                 i1: (i0 + 1).min(src_len - 1),
-                w1: s - i0 as f32,
+                w1: ((s - i0 as f32) * 256.0).round() as u32,
             }
         })
         .collect()
@@ -161,21 +161,29 @@ impl Preprocessor {
         let x_hi = ((lb.off_x + frame.width as f32 * lb.scale).floor() as usize).min(size);
         let y_lo = lb.off_y.ceil() as usize;
         let y_hi = ((lb.off_y + frame.height as f32 * lb.scale).floor() as usize).min(size);
-        for dy in y_lo..y_hi {
+        // Virgule fixe (poids sur 8 bits par axe, 16 bits au total) : pas de conversion flottante
+        // par pixel, et des tranches de lignes plutot que des indices absolus.
+        for (dy, out_row) in self
+            .rgb
+            .chunks_exact_mut(size * 3)
+            .enumerate()
+            .take(y_hi)
+            .skip(y_lo)
+        {
             let ty = self.ys[dy];
-            let r0 = ty.i0 as usize * w * 3;
-            let r1 = ty.i1 as usize * w * 3;
-            for dx in x_lo..x_hi {
-                let tx = self.xs[dx];
+            let (wy1, wy0) = (ty.w1, 256 - ty.w1);
+            let row0 = &frame.data[ty.i0 as usize * w * 3..][..w * 3];
+            let row1 = &frame.data[ty.i1 as usize * w * 3..][..w * 3];
+            let (out, _) = out_row[x_lo * 3..x_hi * 3].as_chunks_mut::<3>();
+            for (px, tx) in out.iter_mut().zip(&self.xs[x_lo..x_hi]) {
                 let (a, b) = (tx.i0 as usize * 3, tx.i1 as usize * 3);
-                let out = (dy * size + dx) * 3;
+                let (wx1, wx0) = (tx.w1, 256 - tx.w1);
+                let (p00, p01) = (&row0[a..a + 3], &row0[b..b + 3]);
+                let (p10, p11) = (&row1[a..a + 3], &row1[b..b + 3]);
                 for c in 0..3 {
-                    let top = f32::from(frame.data[r0 + a + c]) * (1.0 - tx.w1)
-                        + f32::from(frame.data[r0 + b + c]) * tx.w1;
-                    let bottom = f32::from(frame.data[r1 + a + c]) * (1.0 - tx.w1)
-                        + f32::from(frame.data[r1 + b + c]) * tx.w1;
-                    let v = top * (1.0 - ty.w1) + bottom * ty.w1;
-                    self.rgb[out + c] = (v + 0.5).clamp(0.0, 255.0) as u8;
+                    let top = u32::from(p00[c]) * wx0 + u32::from(p01[c]) * wx1;
+                    let bottom = u32::from(p10[c]) * wx0 + u32::from(p11[c]) * wx1;
+                    px[c] = ((top * wy0 + bottom * wy1 + 32768) >> 16) as u8;
                 }
             }
         }

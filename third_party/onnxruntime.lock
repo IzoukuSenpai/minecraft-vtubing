@@ -1,6 +1,8 @@
 # ONNX Runtime epingle (CPU, Windows x64). Source officielle : paquet NuGet Microsoft.ML.OnnxRuntime
 # (proprietaire "Microsoft", verifie) ; le depot GitHub microsoft/onnxruntime repond 404 depuis
 # les postes de dev au moment de l'epinglage, le zip GitHub n'a donc pas pu etre recupere.
+# Appariement : la crate `ort` 2.0.0-rc.15 cible ONNX Runtime 1.31 ; la 1.32 epinglee ici est
+# validee uniquement par les tests CI (une info de version dans les logs, aucun echec).
 # Licence : MIT (LICENSE et ThirdPartyNotices.txt dans le paquet).
 # La DLL est signee Authenticode par Microsoft Corporation (verifie a l'epinglage).
 # Jamais committee dans git : recuperee et verifiee par la CI, installee a cote de l'exe.

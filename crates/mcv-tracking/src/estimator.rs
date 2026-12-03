@@ -1,4 +1,4 @@
-//! Estimateur de pose : MoveNet sur ONNX Runtime, CPU, 1 thread (AzurHOSTS).
+//! Estimateur de pose : MoveNet sur ONNX Runtime, CPU, 2 threads intra-op au maximum (AzurHOSTS).
 //! L'image est empruntee le temps de l'appel, jamais conservee, jamais ecrite.
 
 use std::path::Path;
@@ -10,7 +10,7 @@ use ort::session::Session;
 use ort::value::{TensorElementType, TensorRef};
 
 use crate::keypoints::Keypoints;
-use crate::model::{parse_output, Preprocessor, RgbFrame, MODEL_BYTES};
+use crate::model::{parse_output, Letterbox, Preprocessor, RgbFrame, MODEL_BYTES};
 use crate::runtime::{load_runtime, TrackingError};
 
 /// Type d'entree du modele tel que lu dans la session, avec son tampon reutilise.
@@ -21,20 +21,38 @@ enum InputBuf {
 
 pub struct PoseEstimator {
     session: Session,
-    input_name: String,
     input_size: u32,
     pre: Preprocessor,
     input: InputBuf,
 }
 
-fn build_session(env: &Environment) -> ort::Result<Session> {
+/// Reglages de session (mesures A/B dans `estimator_tuning_ab`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tuning {
+    pub intra_threads: usize,
+    pub spinning: bool,
+    pub level: GraphOptimizationLevel,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            // Mesure (voir estimator_tuning_ab) : 2 threads ~25-30 % plus rapide que 1 ; l'attente
+            // active et le niveau d'optimisation ne changent rien de significatif.
+            intra_threads: 2,
+            spinning: false,
+            level: GraphOptimizationLevel::Level3,
+        }
+    }
+}
+
+fn build_session(env: &Environment, t: Tuning) -> ort::Result<Session> {
     let mut builder = Session::builder(env)?
-        .with_optimization_level(GraphOptimizationLevel::Level3)?
-        .with_intra_threads(1)?
+        .with_optimization_level(t.level)?
+        .with_intra_threads(t.intra_threads)?
         .with_inter_threads(1)?
         .with_parallel_execution(false)?
-        // Pas d'attente active : le thread de suivi ne doit pas consommer du CPU a vide.
-        .with_intra_op_spinning(false)?
+        .with_intra_op_spinning(t.spinning)?
         .with_inter_op_spinning(false)?
         .with_execution_providers([CPU::default().build()])?;
     builder.commit_from_memory(MODEL_BYTES)
@@ -43,11 +61,14 @@ fn build_session(env: &Environment) -> ort::Result<Session> {
 impl PoseEstimator {
     /// `dll_dir` : dossier absolu contenant `onnxruntime.dll` (le dossier de l'exe en production).
     pub fn new(dll_dir: &Path) -> Result<Self, TrackingError> {
+        Self::with_tuning(dll_dir, Tuning::default())
+    }
+
+    pub(crate) fn with_tuning(dll_dir: &Path, tuning: Tuning) -> Result<Self, TrackingError> {
         let env = load_runtime(dll_dir)?;
-        let session = build_session(env).map_err(|_| TrackingError::Model)?;
+        let session = build_session(env, tuning).map_err(|_| TrackingError::Model)?;
 
         let outlet = session.inputs().first().ok_or(TrackingError::Model)?;
-        let input_name = outlet.name().to_owned();
         let (ty, shape) = match outlet.dtype() {
             ort::value::ValueType::Tensor { ty, shape, .. } => (*ty, shape.clone()),
             _ => return Err(TrackingError::Model),
@@ -70,7 +91,6 @@ impl PoseEstimator {
         }
         Ok(PoseEstimator {
             session,
-            input_name,
             input_size: size,
             pre: Preprocessor::new(size),
             input,
@@ -84,9 +104,13 @@ impl PoseEstimator {
 
     pub fn estimate(&mut self, frame: &RgbFrame<'_>) -> Result<Keypoints, TrackingError> {
         let lb = self.pre.run(frame)?;
+        self.run_model(&lb)
+    }
+
+    /// Inference sur `self.pre.rgb` (deja rempli par le pretraitement).
+    fn run_model(&mut self, lb: &Letterbox) -> Result<Keypoints, TrackingError> {
         let s = self.input_size as usize;
         let shape = [1usize, s, s, 3];
-        let _ = &self.input_name; // une seule entree : passage positionnel.
         let outputs = match &mut self.input {
             InputBuf::I32(buf) => {
                 for (d, &v) in buf.iter_mut().zip(&self.pre.rgb) {
@@ -110,7 +134,7 @@ impl PoseEstimator {
         let (out_shape, data) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|_| TrackingError::Inference)?;
-        let keypoints = parse_output(out_shape, data, &lb)?;
+        let keypoints = parse_output(out_shape, data, lb)?;
         Ok(keypoints.sanitized())
     }
 }
@@ -118,7 +142,10 @@ impl PoseEstimator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keypoints::{LEFT_SHOULDER, MIN_SCORE, NOSE, RIGHT_SHOULDER};
+    use crate::keypoints::{
+        LEFT_EAR, LEFT_EYE, LEFT_HIP, LEFT_SHOULDER, LEFT_WRIST, MIN_SCORE, NOSE, RIGHT_EAR,
+        RIGHT_EYE, RIGHT_HIP, RIGHT_SHOULDER, RIGHT_WRIST,
+    };
     use std::path::PathBuf;
     use std::time::Instant;
 
@@ -173,16 +200,55 @@ mod tests {
         let k = est
             .estimate(&RgbFrame::new(&buf[..info.buffer_size()], w, h).unwrap())
             .expect("estimate");
-        let (nose, ls, rs) = (
-            k.points[NOSE],
-            k.points[LEFT_SHOULDER],
-            k.points[RIGHT_SHOULDER],
+        // Coordonnees de l'image source (480x320, non miroir), mesurees a la main sur la photo :
+        // l'homme est assis de profil, tourne vers la DROITE de l'image, bras tendus vers
+        // l'ordinateur portable. Les boites sont larges (environ +-15 px) mais excluent une
+        // inversion x/y, et une lettre-boite non retiree (elle decale le nez de 17 px en y).
+        let px = |i: usize| (k.points[i].x * w as f32, k.points[i].y * h as f32);
+        let in_box = |i: usize, name: &str, x: (f32, f32), y: (f32, f32)| {
+            let p = k.points[i];
+            let (cx, cy) = px(i);
+            assert!(p.score >= MIN_SCORE, "{name}: score {}", p.score);
+            assert!(
+                (x.0..=x.1).contains(&cx) && (y.0..=y.1).contains(&cy),
+                "{name} at ({cx:.0}, {cy:.0}) outside x {x:?} y {y:?}"
+            );
+        };
+        in_box(NOSE, "nose", (210.0, 245.0), (95.0, 122.0));
+        in_box(
+            LEFT_SHOULDER,
+            "left shoulder",
+            (185.0, 225.0),
+            (120.0, 150.0),
         );
-        for p in [nose, ls, rs] {
-            assert!(p.score >= MIN_SCORE, "score {}", p.score);
-            assert!((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y));
-        }
-        assert!(nose.y < ls.y && nose.y < rs.y, "head above shoulders");
+        in_box(
+            RIGHT_SHOULDER,
+            "right shoulder",
+            (185.0, 225.0),
+            (120.0, 150.0),
+        );
+        in_box(LEFT_WRIST, "left wrist", (250.0, 295.0), (125.0, 160.0));
+        in_box(RIGHT_WRIST, "right wrist", (250.0, 295.0), (125.0, 160.0));
+        in_box(LEFT_HIP, "left hip", (215.0, 250.0), (188.0, 215.0));
+        in_box(RIGHT_HIP, "right hip", (215.0, 250.0), (188.0, 215.0));
+
+        // Gauche/droite. Le sujet est de profil et regarde vers la droite de l'image : le nez est
+        // a droite des oreilles, et l'oreille gauche du sujet (la plus eloignee de la camera, vue
+        // de trois quarts) est a droite de son oreille droite. Une inversion gauche/droite des
+        // indices ferait echouer ces ordres (ecart mesure : 7 px pour les oreilles).
+        let (nose_x, lear_x, rear_x) = (px(NOSE).0, px(LEFT_EAR).0, px(RIGHT_EAR).0);
+        assert!(nose_x > lear_x && nose_x > rear_x, "face points right");
+        assert!(
+            lear_x > rear_x,
+            "left ear right of right ear: {lear_x} vs {rear_x}"
+        );
+        assert!(
+            px(LEFT_EYE).0 > px(RIGHT_EYE).0,
+            "left eye right of right eye"
+        );
+        // Cote vertical : la tete est au-dessus des epaules, elles-memes au-dessus des hanches.
+        assert!(k.points[NOSE].y < k.points[LEFT_SHOULDER].y);
+        assert!(k.points[LEFT_SHOULDER].y < k.points[LEFT_HIP].y);
     }
 
     #[test]
@@ -240,5 +306,79 @@ mod tests {
             "INFERENCE_MS runs={runs} mean={mean:.2} p95={p95:.2} min={:.2}",
             ms[0]
         );
+    }
+
+    fn stats(mut ms: Vec<f64>) -> (f64, f64, f64) {
+        ms.sort_by(|a, b| a.total_cmp(b));
+        let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+        let p95 = ms[(ms.len() * 95)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(ms.len() - 1)];
+        (mean, p95, ms[ms.len() / 2])
+    }
+
+    /// Mesure A/B des reglages de session, preprocessing et inference separes. Les configurations
+    /// sont alternees (tours) pour subir la meme charge machine.
+    /// `cargo test --release -p mcv-tracking estimator_tuning_ab -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn estimator_tuning_ab() {
+        use GraphOptimizationLevel::{All, Level3};
+        let Some(dir) = ort_dir() else { return };
+        let rounds = std::env::var("MCV_BENCH_RUNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(10)
+            .clamp(1, 200);
+        let data: Vec<u8> = (0..640 * 480 * 3).map(|i| ((i * 7) % 253) as u8).collect();
+        let frame = RgbFrame::new(&data, 640, 480).unwrap();
+        let configs = [
+            (1, false, Level3),
+            (1, false, All),
+            (1, true, Level3),
+            (2, false, Level3),
+            (2, false, All),
+            (2, true, Level3),
+        ];
+        let mut ests: Vec<_> = configs
+            .iter()
+            .map(|&(intra_threads, spinning, level)| {
+                let t = Tuning {
+                    intra_threads,
+                    spinning,
+                    level,
+                };
+                let mut e = PoseEstimator::with_tuning(&dir, t).expect("estimator");
+                for _ in 0..10 {
+                    e.estimate(&frame).unwrap();
+                }
+                e
+            })
+            .collect();
+        let mut acc = vec![(vec![], vec![], vec![]); configs.len()];
+        for _ in 0..rounds {
+            for (est, (total, pre, run)) in ests.iter_mut().zip(acc.iter_mut()) {
+                for _ in 0..20 {
+                    let t0 = Instant::now();
+                    let lb = est.pre.run(&frame).unwrap();
+                    let t1 = Instant::now();
+                    est.run_model(&lb).unwrap();
+                    let t2 = Instant::now();
+                    total.push((t2 - t0).as_secs_f64() * 1000.0);
+                    pre.push((t1 - t0).as_secs_f64() * 1000.0);
+                    run.push((t2 - t1).as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        for (&(intra, spinning, level), (total, pre, run)) in configs.iter().zip(acc) {
+            let (m, p, med) = stats(total);
+            println!(
+                "AB intra={intra} spin={spinning} level={level:?} n={} mean={m:.2} p95={p:.2} median={med:.2} pre={:.2} run={:.2}",
+                rounds * 20,
+                stats(pre).0,
+                stats(run).0
+            );
+        }
     }
 }
