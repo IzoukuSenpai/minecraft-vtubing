@@ -1,5 +1,8 @@
 //! Decor : decodage des images de fond (entree non fiable) et decor par defaut.
 
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use std::io::Cursor;
+
 /// Cote maximal accepte pour une image de fond.
 pub const MAX_BACKGROUND_DIM: u32 = 8192;
 
@@ -21,23 +24,79 @@ pub enum RenderError {
     InvalidImage,
 }
 
-pub fn decode_background(_bytes: &[u8]) -> Result<Background, RenderError> {
-    Err(RenderError::InvalidImage)
+/// Decode un decor PNG ou JPEG (entree non fiable).
+///
+/// Le format est detecte par les octets d'en-tete, les dimensions sont lues
+/// avant tout decodage des pixels et les limites d'allocation du decodeur sont
+/// actives (512 Mio par defaut dans `image`).
+pub fn decode_background(bytes: &[u8]) -> Result<Background, RenderError> {
+    let format = detect_format(bytes).ok_or(RenderError::UnsupportedFormat)?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(Limits::default());
+    let decoder = reader
+        .into_decoder()
+        .map_err(|_| RenderError::InvalidImage)?;
+    let (width, height) = decoder.dimensions();
+    if width > MAX_BACKGROUND_DIM || height > MAX_BACKGROUND_DIM {
+        return Err(RenderError::TooLarge(width, height));
+    }
+    if width == 0 || height == 0 {
+        return Err(RenderError::InvalidImage);
+    }
+    let image = DynamicImage::from_decoder(decoder).map_err(|_| RenderError::InvalidImage)?;
+    let rgba = image.into_rgba8();
+    if rgba.dimensions() != (width, height) {
+        return Err(RenderError::InvalidImage);
+    }
+    Ok(Background {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
 }
 
+fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
+    const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    const JPEG: [u8; 3] = [0xFF, 0xD8, 0xFF];
+    if bytes.starts_with(&PNG) {
+        Some(ImageFormat::Png)
+    } else if bytes.starts_with(&JPEG) {
+        Some(ImageFormat::Jpeg)
+    } else {
+        None
+    }
+}
+
+/// Degrade vertical 16x9 : `#0B1020` en haut vers `#1E90FF` en bas.
 pub fn default_background() -> Background {
+    const TOP: [u8; 3] = [0x0B, 0x10, 0x20];
+    const BOTTOM: [u8; 3] = [0x1E, 0x90, 0xFF];
+    const WIDTH: u32 = 16;
+    const HEIGHT: u32 = 9;
+    let mut rgba = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+    for y in 0..HEIGHT {
+        let t = y as f32 / (HEIGHT - 1) as f32;
+        let lerp = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+        let row = [
+            lerp(TOP[0], BOTTOM[0]),
+            lerp(TOP[1], BOTTOM[1]),
+            lerp(TOP[2], BOTTOM[2]),
+            255,
+        ];
+        for _ in 0..WIDTH {
+            rgba.extend_from_slice(&row);
+        }
+    }
     Background {
-        rgba: Vec::new(),
-        width: 0,
-        height: 0,
+        rgba,
+        width: WIDTH,
+        height: HEIGHT,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{DynamicImage, ImageFormat};
-    use std::io::Cursor;
 
     fn encode(img: DynamicImage, format: ImageFormat) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
@@ -87,8 +146,19 @@ mod tests {
 
     #[test]
     fn background_rejects_truncated() {
-        let png = encode(DynamicImage::new_rgba8(16, 16), ImageFormat::Png);
-        for len in [12, png.len() / 2, png.len() - 4] {
+        // Pixels pseudo-aleatoires : les donnees compressees dominent le fichier.
+        let mut seed = 0x2545_F491_u32;
+        let raw: Vec<u8> = (0..32 * 32 * 4)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(32, 32, raw).unwrap());
+        let png = encode(img, ImageFormat::Png);
+        for len in [12, png.len() / 2, png.len() * 3 / 4] {
             assert!(
                 matches!(
                     decode_background(&png[..len]),
