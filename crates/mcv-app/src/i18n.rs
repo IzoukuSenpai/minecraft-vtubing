@@ -43,12 +43,13 @@ pub enum Key {
     FileDialogPng,
     FileDialogImages,
     GpuError,
+    StartupError,
 }
 
 impl Key {
     /// Toutes les cles (utilise par les tests de couverture des textes).
     #[cfg(test)]
-    pub const ALL: [Key; 37] = [
+    pub const ALL: [Key; 38] = [
         Key::SkinHeader,
         Key::UsernameLabel,
         Key::LoadButton,
@@ -86,6 +87,7 @@ impl Key {
         Key::FileDialogPng,
         Key::FileDialogImages,
         Key::GpuError,
+        Key::StartupError,
     ];
 }
 
@@ -129,7 +131,7 @@ fn fr(key: Key) -> &'static str {
         Key::AboutCredit => "Développé par AzurHOSTS (azurhosts.com), propulsé par AzurWare.fr",
         Key::AboutNiam => "Inspiré de Minecraft VTuber, une application web de Niam",
         Key::AboutMojang => {
-            "Ceci n'est pas un produit Minecraft officiel. Non approuvé par Mojang ou Microsoft, et non affilié à ceux-ci."
+            "Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft. Ceci n'est pas un produit Minecraft officiel. Non approuvé par Mojang ou Microsoft, et non affilié à ceux-ci."
         }
         Key::AboutLicense => "Licence MIT",
         Key::PreviewFpsPrefix => "Aperçu :",
@@ -138,6 +140,7 @@ fn fr(key: Key) -> &'static str {
         Key::FileDialogPng => "Skin PNG",
         Key::FileDialogImages => "Images",
         Key::GpuError => "Aucune carte graphique compatible DirectX 12 n'a été trouvée.",
+        Key::StartupError => "Minecraft VTubing n'a pas pu démarrer.",
     }
 }
 
@@ -182,6 +185,7 @@ fn en(key: Key) -> &'static str {
         Key::FileDialogPng => "PNG skin",
         Key::FileDialogImages => "Images",
         Key::GpuError => "No DirectX 12 compatible graphics card was found.",
+        Key::StartupError => "Minecraft VTubing could not start.",
     }
 }
 
@@ -235,6 +239,28 @@ mod tests {
             for lang in [Language::Fr, Language::En] {
                 assert!(!t(lang, key).contains('\u{2014}'), "{key:?} {lang:?}");
             }
+        }
+    }
+
+    const MOJANG_NOTICE: &str =
+        "Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.";
+
+    #[test]
+    fn about_mojang_notice_is_the_exact_english_sentence_in_both_languages() {
+        for lang in [Language::Fr, Language::En] {
+            assert!(
+                t(lang, Key::AboutMojang).contains(MOJANG_NOTICE),
+                "{lang:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_skin_loader_warning_is_translated() {
+        for warning in crate::skin_loader::ALL_WARNINGS {
+            let english = warning_text(Language::En, warning);
+            assert_ne!(english, *warning, "avertissement non traduit : {warning}");
+            assert!(!english.trim().is_empty(), "{warning}");
         }
     }
 

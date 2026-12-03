@@ -154,6 +154,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_mirror_swaps_side_faces_and_covers_leg() {
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let mut img = opaque(64, 32);
+        // Bras droit (origine 40,16), face droite (offset 0,4), colonne 0.
+        img.put_pixel(40, 20, Rgba(red));
+        // Jambe droite (origine 0,16), face avant (offset 4,4), colonne 0.
+        img.put_pixel(4, 20, Rgba(blue));
+        let s = decode_skin_png(&png(&img), None).unwrap();
+        // Bras gauche (origine 32,48), face gauche (offset 8,4), derniere colonne : 32+8+3, 48+4.
+        assert_eq!(px(&s, 43, 52), red);
+        // Jambe gauche (origine 16,48), face avant (offset 4,4), colonne miroir : 16+4+3, 48+4.
+        assert_eq!(px(&s, 23, 52), blue);
+    }
+
+    #[test]
     fn rejects_bad_dimensions() {
         for (w, h) in [(128, 128), (64, 63)] {
             let r = decode_skin_png(&png(&opaque(w, h)), None);

@@ -49,7 +49,7 @@ struct BoxSpec {
     /// Dimensions UV (largeur, hauteur, profondeur) de la boite complete du skin.
     dims: (f32, f32, f32),
     /// Decalage vertical (en pixels) et hauteur de la tranche UV pour les cotes.
-    side_v: (f32, f32),
+    v_slice: (f32, f32),
     /// Gonflement de la seconde couche.
     inflate: f32,
 }
@@ -69,7 +69,7 @@ fn boxes(model: SkinModel) -> Vec<BoxSpec> {
                 uv_base: base,
                 uv_overlay: overlay,
                 dims: (aw, 12.0, 4.0),
-                side_v: (offset, 6.0),
+                v_slice: (offset, 6.0),
                 inflate: 0.25,
             }
         };
@@ -86,7 +86,7 @@ fn boxes(model: SkinModel) -> Vec<BoxSpec> {
         uv_base: base,
         uv_overlay: overlay,
         dims,
-        side_v: (0.0, dims.1),
+        v_slice: (0.0, dims.1),
         inflate,
     };
     let r = (-4.0 - aw, -4.0);
@@ -178,7 +178,7 @@ type Rect = (f32, f32, f32, f32);
 fn push_box(mesh: &mut Mesh, spec: &BoxSpec, uv_origin: (f32, f32), inflate: f32) {
     let (u, v) = uv_origin;
     let (w, _h, d) = spec.dims;
-    let (off, sh) = spec.side_v;
+    let (off, sh) = spec.v_slice;
     let [x0, y0, z0] = spec.min.map(|c| c - inflate);
     let [x1, y1, z1] = spec.max.map(|c| c + inflate);
     let side_v = v + d + off;
@@ -405,6 +405,75 @@ mod tests {
             let n = Vec3::from(m.vertices[tri[0] as usize].normal);
             let geo = (p(tri[1]) - p(tri[0])).cross(p(tri[2]) - p(tri[0]));
             assert!(geo.dot(n) > 0.0, "triangle mal oriente");
+        }
+    }
+
+    #[test]
+    fn face_normals_point_away_from_the_box_center() {
+        use glam::Vec3;
+        for model in [SkinModel::Classic, SkinModel::Slim] {
+            let m = build_mesh(model);
+            let specs = boxes(model);
+            // 6 faces de 4 sommets par boite, couche de base puis seconde couche.
+            assert_eq!(m.vertices.len(), specs.len() * 2 * 24);
+            for (face_idx, face) in m.vertices.chunks(4).enumerate() {
+                let spec = &specs[(face_idx / 6) % specs.len()];
+                let center = (Vec3::from(spec.min) + Vec3::from(spec.max)) / 2.0;
+                let face_center = face.iter().map(|v| Vec3::from(v.pos)).sum::<Vec3>() / 4.0;
+                let normal = Vec3::from(face[0].normal);
+                assert!(
+                    normal.dot(face_center - center) > 0.0,
+                    "face {face_idx} ({:?}) : normale rentrante",
+                    spec.part
+                );
+            }
+        }
+    }
+
+    /// Coins min et max d'une suite de sommets.
+    fn bounds(vs: &[Vertex]) -> ([f32; 3], [f32; 3]) {
+        let mut min = [f32::MAX; 3];
+        let mut max = [f32::MIN; 3];
+        for v in vs {
+            for a in 0..3 {
+                min[a] = min[a].min(v.pos[a]);
+                max[a] = max[a].max(v.pos[a]);
+            }
+        }
+        (min, max)
+    }
+
+    #[test]
+    fn overlay_layer_uv_origins_and_inflate() {
+        let m = build_mesh(SkinModel::Classic);
+        let specs = boxes(SkinModel::Classic);
+        let n = specs.len();
+        // (partie, origine UV attendue de la face avant de la seconde couche)
+        let expected = [
+            (Part::Head, (40.0, 8.0)),
+            (Part::Torso, (20.0, 36.0)),
+            (Part::RightArmUpper, (44.0, 36.0)),
+            (Part::LeftArmUpper, (52.0, 52.0)),
+            (Part::RightLeg, (4.0, 36.0)),
+            (Part::LeftLeg, (4.0, 52.0)),
+        ];
+        for (part, (eu, ev)) in expected {
+            let i = specs.iter().position(|s| s.part == part).unwrap();
+            // La face avant (+Z) est la premiere face de la boite : sommets
+            // bas-gauche (u0, v1) puis, en 4e position, haut-gauche (u0, v0).
+            let front = &m.vertices[(n + i) * 24..(n + i) * 24 + 4];
+            assert_eq!(front[0].normal, [0.0, 0.0, 1.0]);
+            assert!(close(front[3].uv[0] * 64.0, eu), "{part:?} u");
+            assert!(close(front[3].uv[1] * 64.0, ev), "{part:?} v");
+        }
+        for (i, spec) in specs.iter().enumerate() {
+            let (bmin, bmax) = bounds(&m.vertices[i * 24..(i + 1) * 24]);
+            let (omin, omax) = bounds(&m.vertices[(n + i) * 24..(n + i + 1) * 24]);
+            let inflate = if spec.part == Part::Head { 0.5 } else { 0.25 };
+            for a in 0..3 {
+                assert!(close(bmin[a] - omin[a], inflate), "{:?} min {a}", spec.part);
+                assert!(close(omax[a] - bmax[a], inflate), "{:?} max {a}", spec.part);
+            }
         }
     }
 

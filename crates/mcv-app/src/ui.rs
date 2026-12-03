@@ -261,7 +261,7 @@ impl AppState {
 
     /// Traite un resultat du chargeur. Renvoie `true` si le skin doit etre
     /// affiche. Un skin par defaut ne remplace jamais un vrai skin deja affiche :
-    /// seul l'avertissement change.
+    /// seul l'avertissement change. Il n'enregistre jamais le pseudo demande.
     pub fn on_skin_resolved(&mut self, resolved: &ResolvedSkin) -> bool {
         self.skin_loading = false;
         self.skin_warning.clone_from(&resolved.warning);
@@ -269,9 +269,13 @@ impl AppState {
             self.skin_source,
             Some(SkinSource::File | SkinSource::Network | SkinSource::Cache)
         );
-        if resolved.source == SkinSource::Fallback && showing_real {
+        if resolved.source == SkinSource::Fallback {
+            // Le pseudo demande n'est jamais enregistre pour un skin par defaut
+            // (joueur inconnu, hors ligne sans cache...).
             self.pending_skin = None;
-            return false;
+            if showing_real {
+                return false;
+            }
         }
         self.skin_source = Some(resolved.source);
         if let Some(request) = self.pending_skin.take() {
@@ -677,6 +681,24 @@ mod tests {
         assert_eq!(state.settings.skin_username, "Izouku");
         assert!(state.skin_status().contains("Joueur introuvable"));
         assert_eq!(state.skin_source, Some(SkinSource::Network));
+    }
+
+    #[test]
+    fn fallback_result_never_persists_the_requested_username() {
+        let mut state = AppState::new(Settings::default());
+        let request = SkinRequest {
+            username: "zzzzzzzzzzzzzzzz".to_string(),
+            file: None,
+        };
+        state.begin_skin_load(&request);
+        let accepted = state.on_skin_resolved(&resolved(
+            SkinSource::Fallback,
+            Some("Skin introuvable hors ligne"),
+        ));
+        assert!(accepted, "le skin par defaut est affiche (aucun vrai skin)");
+        assert_eq!(state.settings.skin_username, "Izouku");
+        assert!(!state.save.dirty);
+        assert!(state.skin_status().contains("Skin introuvable hors ligne"));
     }
 
     #[test]

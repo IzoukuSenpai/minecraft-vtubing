@@ -53,6 +53,21 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Vrai si le demarrage a echoue faute d'adaptateur ou de peripherique wgpu.
+/// Les autres erreurs ne sont pas montrees telles quelles (details internes).
+fn is_gpu_error(error: &eframe::Error) -> bool {
+    use eframe::egui_wgpu::WgpuError;
+    matches!(
+        error,
+        eframe::Error::Wgpu(
+            WgpuError::RequestAdapterError(_)
+                | WgpuError::CustomNativeAdapterSelectionError(_)
+                | WgpuError::NoSurfaceFormatsAvailable
+                | WgpuError::RequestDeviceError(_)
+        )
+    )
+}
+
 fn main() -> ExitCode {
     let settings_path = settings_path();
     let settings = settings_path
@@ -77,12 +92,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            #[cfg(not(feature = "smoke"))]
-            let _ = &error;
+            let message = if is_gpu_error(&error) {
+                Key::GpuError
+            } else {
+                Key::StartupError
+            };
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title(WINDOW_TITLE)
-                .set_description(t(language, Key::GpuError))
+                .set_description(t(language, message))
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
             ExitCode::from(1)

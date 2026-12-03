@@ -51,24 +51,45 @@ pub(crate) fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>
     Ok(buf)
 }
 
+// Avertissements du chargeur (francais) ; leur traduction est dans `i18n`.
+const W_FILE_INVALID: &str = "Fichier de skin invalide";
+const W_FILE_TOO_LARGE: &str = "Fichier de skin trop volumineux";
+const W_FILE_UNREADABLE: &str = "Fichier de skin illisible";
+const W_USERNAME_INVALID: &str = "Pseudo invalide";
+const W_PLAYER_NOT_FOUND: &str = "Joueur introuvable";
+const W_OFFLINE: &str = "Skin introuvable hors ligne";
+const W_MOJANG_UNEXPECTED: &str = "Réponse inattendue de Mojang";
+
+/// Tous les avertissements que ce module peut produire (teste contre `i18n`).
+#[cfg(test)]
+pub(crate) const ALL_WARNINGS: &[&str] = &[
+    W_FILE_INVALID,
+    W_FILE_TOO_LARGE,
+    W_FILE_UNREADABLE,
+    W_USERNAME_INVALID,
+    W_PLAYER_NOT_FOUND,
+    W_OFFLINE,
+    W_MOJANG_UNEXPECTED,
+];
+
 fn load_skin_file(path: &Path) -> Result<Skin, &'static str> {
     // Avant tout acces disque : refuse UNC (fuite NTLM), peripheriques et tubes.
     if !is_safe_local_path(path) {
-        return Err("Fichier de skin invalide");
+        return Err(W_FILE_INVALID);
     }
     let bytes = read_file_limited(path, MAX_SKIN_BYTES).map_err(|e| match e {
-        SkinError::TooLarge => "Fichier de skin trop volumineux",
-        _ => "Fichier de skin illisible",
+        SkinError::TooLarge => W_FILE_TOO_LARGE,
+        _ => W_FILE_UNREADABLE,
     })?;
-    decode_skin_png(&bytes, None).map_err(|_| "Fichier de skin invalide")
+    decode_skin_png(&bytes, None).map_err(|_| W_FILE_INVALID)
 }
 
 fn network_warning(error: &SkinError) -> &'static str {
     match error {
-        SkinError::InvalidUsername => "Pseudo invalide",
-        SkinError::NotFound => "Joueur introuvable",
-        SkinError::Network(_) => "Skin introuvable hors ligne",
-        _ => "Réponse inattendue de Mojang",
+        SkinError::InvalidUsername => W_USERNAME_INVALID,
+        SkinError::NotFound => W_PLAYER_NOT_FOUND,
+        SkinError::Network(_) => W_OFFLINE,
+        _ => W_MOJANG_UNEXPECTED,
     }
 }
 
@@ -103,7 +124,7 @@ pub fn resolve_skin(settings: &Settings, http: &dyn HttpGet, cache: &SkinCache) 
         warning: Some(join_warnings(warning, message)),
     };
     if validate_username(name).is_err() {
-        return fail(warning, "Pseudo invalide");
+        return fail(warning, W_USERNAME_INVALID);
     }
 
     if let Some(skin) = cache.load(name) {

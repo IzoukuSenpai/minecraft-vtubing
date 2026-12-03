@@ -136,15 +136,28 @@ fn is_reserved_device_name(component: &std::ffi::OsStr) -> bool {
         stem.strip_prefix(prefix)
             .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
     };
-    RESERVED_DEVICE_NAMES.contains(&stem.as_str()) || numbered("COM") || numbered("LPT")
+    // Windows traite aussi COM/LPT suivis d'un exposant 1, 2 ou 3 comme des peripheriques.
+    let superscript = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}"))
+    };
+    RESERVED_DEVICE_NAMES.contains(&stem.as_str())
+        || numbered("COM")
+        || numbered("LPT")
+        || superscript("COM")
+        || superscript("LPT")
 }
 
 /// Vrai pour un chemin local absolu sur un lecteur (`C:\...`). Aucun acces disque.
 /// Refuse UNC, chemins verbatim, peripheriques, chemins relatifs, `..`, noms
-/// reserves de Windows et flux alternatifs (`:`).
+/// reserves de Windows (dont COM/LPT avec exposants), flux alternatifs (`:`),
+/// NUL et caracteres de controle ASCII.
 pub fn is_safe_local_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     let text = path.to_string_lossy();
+    if text.chars().any(|c| (c as u32) < 0x20) {
+        return false;
+    }
     if text.starts_with("//") || text.starts_with(r"\\") || !path.is_absolute() {
         return false;
     }
@@ -351,9 +364,23 @@ mod tests {
             r"C:\COM1\a.png",
             r"C:\dir\lpt9 .txt",
             r"C:\dir\a.png:stream",
+            r"C:\dir\COM¹",
+            r"C:\dir\com².png",
+            r"C:\dir\LPT³.txt",
+            "C:\\dir\\a\0b.png",
+            "C:\\dir\\a\x1fb.png",
             "",
         ] {
-            assert!(!is_safe_local_path(Path::new(p)), "{p}");
+            assert!(!is_safe_local_path(Path::new(p)), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn safe_path_accepts_forward_slashes_and_trailing_dot_or_space() {
+        // Win32 retire le point et l'espace finaux : `a.png.` designe le fichier
+        // ordinaire `a.png`, ni un peripherique ni un flux, donc c'est sur.
+        for p in ["C:/x.png", r"C:\a.png.", r"C:\a.png "] {
+            assert!(is_safe_local_path(Path::new(p)), "{p}");
         }
     }
 

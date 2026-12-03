@@ -165,6 +165,31 @@ mod tests {
     }
 
     #[test]
+    fn torso_and_elbow_compose_in_order() {
+        let pose = Pose {
+            torso_roll: 0.3,
+            right_arm: ArmPose {
+                elbow: 1.0,
+                ..ArmPose::NEUTRAL
+            },
+            ..Pose::NEUTRAL
+        };
+        let t = part_transforms(&pose);
+        let pivot = Vec3::new(-6.0, 18.0, 0.0);
+        let via_torso = at(t[Part::Torso as usize], pivot);
+        assert!(via_torso.distance(pivot) > 0.5, "le buste doit bouger");
+        // Epaule a 0 : le haut du bras suit le buste ; le pivot du coude est sur
+        // l'axe de pliage, donc l'avant-bras le laisse la ou le buste le met.
+        assert!(at(t[Part::RightArmUpper as usize], pivot).abs_diff_eq(via_torso, EPS));
+        assert!(at(t[Part::RightArmLower as usize], pivot).abs_diff_eq(via_torso, EPS));
+        // Un point de l'avant-bras, lui, est deplace par le pliage du coude.
+        let forearm = Vec3::new(-6.0, 12.0, 0.0);
+        let upper = at(t[Part::RightArmUpper as usize], forearm);
+        let lower = at(t[Part::RightArmLower as usize], forearm);
+        assert!(upper.distance(lower) > 1.0, "{upper:?} {lower:?}");
+    }
+
+    #[test]
     fn lower_arm_follows_shoulder() {
         let pose = Pose {
             right_arm: ArmPose {
