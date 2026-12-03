@@ -46,6 +46,17 @@ pub enum UiAction {
     ResizeOutput { width: u32, height: u32 },
 }
 
+/// Coordonnees UV de l'apercu. Le miroir ne concerne que l'apercu : la texture
+/// rendue n'est jamais inversee (elle alimentera aussi la camera virtuelle), on
+/// echange donc les coordonnees horizontales a l'affichage.
+pub fn preview_uv(mirror: bool) -> Rect {
+    if mirror {
+        Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
+    } else {
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+    }
+}
+
 /// Rectangle de l'apercu : le plus grand rectangle de rapport `aspect` qui tient
 /// dans `avail`, centre (bandes noires de part et d'autre si besoin).
 pub fn fit_aspect(avail: Rect, aspect: f32) -> Rect {
@@ -254,9 +265,26 @@ impl AppState {
         self.skin_message = None;
     }
 
-    /// Le thread de chargement s'est arrete.
-    pub fn skin_load_finished(&mut self) {
+    /// Le fichier choisi dans le dialogue est inutilisable : le skin affiche et
+    /// les reglages (`skin_file`, `skin_username`) ne changent pas, seul
+    /// l'avertissement est affiche.
+    pub fn skin_file_rejected(&mut self, warning: &str) {
         self.skin_loading = false;
+        self.pending_skin = None;
+        self.skin_warning = Some(warning.to_string());
+    }
+
+    /// Le canal du thread de chargement est ferme. Si aucun resultat n'est
+    /// arrive (le thread a plante), un message d'etat visible est affiche et le
+    /// skin courant est conserve. Renvoie `true` dans ce cas.
+    pub fn skin_worker_gone(&mut self) -> bool {
+        if !self.skin_loading {
+            return false;
+        }
+        self.skin_loading = false;
+        self.pending_skin = None;
+        self.skin_message = Some(Key::SkinWorkerDied);
+        true
     }
 
     /// Traite un resultat du chargeur. Renvoie `true` si le skin doit etre
@@ -341,6 +369,25 @@ impl AppState {
         self.background_message = Some(reason);
     }
 
+    /// Resultat de l'application du decor au moteur de rendu : si le rendu l'a
+    /// refuse (taille incoherente ou au-dela des limites du GPU), l'erreur est
+    /// affichee et le chemin n'est pas enregistre.
+    pub fn background_applied(&mut self, path: PathBuf, applied: bool) {
+        if applied {
+            self.background_loaded(path);
+        } else {
+            self.background_failed(Key::BgInvalid);
+        }
+    }
+
+    /// Le canal du thread de decor est ferme sans resultat (thread plante) : un
+    /// message d'erreur remplace "Chargement du decor...".
+    pub fn background_worker_gone(&mut self) {
+        if self.background_message == Some(Key::BgLoading) {
+            self.background_message = Some(Key::BgUnreadable);
+        }
+    }
+
     /// Retour au decor par defaut.
     pub fn background_reset(&mut self) {
         self.background_message = None;
@@ -400,7 +447,7 @@ impl AppState {
             let rect = fit_aspect(ui.available_rect_before_wrap(), ASPECT_16_9);
             match preview {
                 Some(id) => {
-                    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    let uv = preview_uv(self.settings.mirror);
                     ui.painter().image(id, rect, uv, Color32::WHITE);
                 }
                 None => {
@@ -711,6 +758,129 @@ mod tests {
         state.begin_skin_load(&request);
         assert!(state.on_skin_resolved(&resolved(SkinSource::Network, None)));
         assert_eq!(state.settings.skin_username, "Notch");
+        assert!(state.save.dirty);
+    }
+
+    #[test]
+    fn preview_uv_swaps_the_horizontal_coordinates_when_mirrored() {
+        let plain = preview_uv(false);
+        assert_eq!(
+            (plain.min, plain.max),
+            (egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+        );
+        let mirrored = preview_uv(true);
+        assert_eq!(
+            (mirrored.min, mirrored.max),
+            (egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn invalid_picked_file_keeps_current_skin_and_settings() {
+        let mut state = AppState::new(Settings::default());
+        assert!(state.on_skin_resolved(&resolved(SkinSource::Network, None)));
+        let before = state.settings.clone();
+        state.save.dirty = false;
+
+        let picked = state
+            .skin_file_chosen(PathBuf::from(r"C:\Users\moi\skin.png"))
+            .or_else(|| {
+                // Hors Windows le chemin n'est pas considere comme local.
+                Some(SkinRequest {
+                    username: state.settings.skin_username.clone(),
+                    file: Some(PathBuf::from("/home/moi/skin.png")),
+                })
+            })
+            .unwrap();
+        state.begin_skin_load(&picked);
+        assert!(state.skin_status().contains("Chargement"));
+        state.skin_file_rejected("Fichier de skin invalide");
+
+        assert_eq!(state.settings, before);
+        assert_eq!(state.settings.skin_file, None);
+        assert_eq!(state.settings.skin_username, "Izouku");
+        assert_eq!(state.skin_source, Some(SkinSource::Network));
+        assert!(!state.save.dirty);
+        assert!(state.pending_skin.is_none());
+        let status = state.skin_status();
+        assert!(status.contains("Fichier de skin invalide"), "{status}");
+        assert!(status.contains("Skin : Mojang"), "{status}");
+        // Un resultat ulterieur ne reprend pas l'ancienne requete.
+        assert!(state.on_skin_resolved(&resolved(SkinSource::Network, None)));
+        assert_eq!(state.settings, before);
+    }
+
+    #[test]
+    fn invalid_picked_file_keeps_the_previous_file_setting() {
+        let previous = PathBuf::from(r"C:\skins\ancien.png");
+        let mut state = AppState::new(Settings {
+            skin_file: Some(previous.clone()),
+            ..Settings::default()
+        });
+        assert!(state.on_skin_resolved(&resolved(SkinSource::File, None)));
+        state.begin_skin_load(&SkinRequest {
+            username: "Izouku".to_string(),
+            file: Some(PathBuf::from(r"C:\skins\mauvais.png")),
+        });
+        state.skin_file_rejected("Fichier de skin invalide");
+        assert_eq!(state.settings.skin_file, Some(previous));
+        assert_eq!(state.skin_source, Some(SkinSource::File));
+    }
+
+    #[test]
+    fn skin_worker_death_shows_a_message_and_keeps_the_skin() {
+        let mut state = AppState::new(Settings::default());
+        assert!(state.on_skin_resolved(&resolved(SkinSource::Network, None)));
+        let before = state.settings.clone();
+        state.begin_skin_load(&SkinRequest {
+            username: "Notch".to_string(),
+            file: None,
+        });
+        assert!(state.skin_worker_gone());
+        assert_eq!(state.skin_message, Some(Key::SkinWorkerDied));
+        assert!(!state.skin_loading);
+        let status = state.skin_status();
+        assert!(status.contains("Skin : Mojang"), "{status}");
+        assert!(
+            status.contains(t(Language::Fr, Key::SkinWorkerDied)),
+            "{status}"
+        );
+        assert_eq!(state.settings, before);
+        // Un canal ferme apres un resultat normal n'est pas une erreur.
+        let mut done = AppState::new(Settings::default());
+        done.begin_skin_load(&done.revert_request());
+        assert!(done.on_skin_resolved(&resolved(SkinSource::Network, None)));
+        assert!(!done.skin_worker_gone());
+        assert_eq!(done.skin_message, None);
+    }
+
+    #[test]
+    fn background_worker_death_shows_a_message_only_while_loading() {
+        let mut state = AppState::new(Settings::default());
+        state.background_worker_gone();
+        assert_eq!(state.background_message, None);
+        let accepted = state.request_background(PathBuf::from(r"C:\decor.png"));
+        if accepted.is_some() {
+            state.background_worker_gone();
+            assert_eq!(state.background_message, Some(Key::BgUnreadable));
+        }
+        state.background_message = None;
+        state.background_failed(Key::BgInvalid);
+        state.background_worker_gone();
+        assert_eq!(state.background_message, Some(Key::BgInvalid));
+    }
+
+    #[test]
+    fn background_refused_by_the_renderer_is_reported_and_not_persisted() {
+        let mut state = AppState::new(Settings::default());
+        let path = PathBuf::from(r"C:\decor.png");
+        state.background_applied(path.clone(), false);
+        assert_eq!(state.settings.background, None);
+        assert_eq!(state.background_message, Some(Key::BgInvalid));
+        assert!(!state.save.dirty);
+        state.background_applied(path.clone(), true);
+        assert_eq!(state.settings.background, Some(path));
+        assert_eq!(state.background_message, None);
         assert!(state.save.dirty);
     }
 

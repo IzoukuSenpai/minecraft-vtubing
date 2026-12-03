@@ -17,6 +17,7 @@ pub enum Key {
     SkinSourceFile,
     SkinSourceFallback,
     SkinPathRefused,
+    SkinWorkerDied,
     BackgroundHeader,
     ChooseBackground,
     DefaultBackground,
@@ -49,7 +50,7 @@ pub enum Key {
 impl Key {
     /// Toutes les cles (utilise par les tests de couverture des textes).
     #[cfg(test)]
-    pub const ALL: [Key; 38] = [
+    pub const ALL: [Key; 39] = [
         Key::SkinHeader,
         Key::UsernameLabel,
         Key::LoadButton,
@@ -61,6 +62,7 @@ impl Key {
         Key::SkinSourceFile,
         Key::SkinSourceFallback,
         Key::SkinPathRefused,
+        Key::SkinWorkerDied,
         Key::BackgroundHeader,
         Key::ChooseBackground,
         Key::DefaultBackground,
@@ -112,6 +114,7 @@ fn fr(key: Key) -> &'static str {
         Key::SkinSourceFile => "Skin : fichier local",
         Key::SkinSourceFallback => "Skin : skin par défaut",
         Key::SkinPathRefused => "Chemin de fichier refusé",
+        Key::SkinWorkerDied => "Le chargement du skin s'est arrêté de façon inattendue",
         Key::BackgroundHeader => "Décor",
         Key::ChooseBackground => "Choisir une image...",
         Key::DefaultBackground => "Décor par défaut",
@@ -157,6 +160,7 @@ fn en(key: Key) -> &'static str {
         Key::SkinSourceFile => "Skin: local file",
         Key::SkinSourceFallback => "Skin: default skin",
         Key::SkinPathRefused => "File path refused",
+        Key::SkinWorkerDied => "Skin loading stopped unexpectedly",
         Key::BackgroundHeader => "Background",
         Key::ChooseBackground => "Choose an image...",
         Key::DefaultBackground => "Default background",

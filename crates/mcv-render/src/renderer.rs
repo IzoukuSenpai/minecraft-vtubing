@@ -298,11 +298,12 @@ impl Renderer {
     }
 
     /// Remplace le skin; reconstruit le maillage si le modele de bras change.
-    /// Un skin dont la taille n'est pas 64x64 RGBA est ignore.
-    pub fn set_skin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, skin: &Skin) {
+    /// Un skin dont la taille n'est pas 64x64 RGBA est ignore. Renvoie `true` si
+    /// le skin a ete applique.
+    pub fn set_skin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, skin: &Skin) -> bool {
         let side = SKIN_SIZE as usize;
         if skin.rgba.len() != side * side * 4 {
-            return;
+            return false;
         }
         write_rgba(
             queue,
@@ -317,11 +318,17 @@ impl Renderer {
             self.index_count = index_count;
             self.model = skin.model;
         }
+        true
     }
 
     /// Remplace le decor. Une image vide, incoherente ou trop grande pour le
-    /// device est ignoree.
-    pub fn set_background(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bg: &Background) {
+    /// device est ignoree. Renvoie `true` si le decor a ete applique.
+    pub fn set_background(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bg: &Background,
+    ) -> bool {
         let max = device
             .limits()
             .max_texture_dimension_2d
@@ -333,7 +340,7 @@ impl Renderer {
             || bg.height > max
             || bg.rgba.len() as u64 != expected
         {
-            return;
+            return false;
         }
         let view = upload_texture(
             device,
@@ -351,6 +358,7 @@ impl Renderer {
             &self.bg_params,
         );
         self.bg_size = (bg.width, bg.height);
+        true
     }
 
     /// Redimensionne la sortie (ignore si une dimension est nulle). La vue

@@ -45,10 +45,61 @@ pub fn decode_skin_png(bytes: &[u8], model: Option<SkinModel>) -> Result<Skin, S
         SkinModel::Classic
     };
 
-    Ok(Skin {
-        rgba,
-        model: model.unwrap_or(detected),
-    })
+    // Le test de transparence ci-dessus doit rester avant l'opacification.
+    let model = model.unwrap_or(detected);
+    force_base_layer_opaque(&mut rgba, model);
+
+    Ok(Skin { rgba, model })
+}
+
+/// Rectangles `(x, y, largeur, hauteur)` de la couche de base des 6 faces d'une
+/// boite de skin d'origine `(ox, oy)` et de dimensions `(w, h, d)` : dessus,
+/// dessous, droite, devant, gauche, derriere. Les coins inutilises du
+/// rectangle englobant n'en font pas partie.
+fn box_faces(
+    ox: usize,
+    oy: usize,
+    w: usize,
+    h: usize,
+    d: usize,
+) -> [(usize, usize, usize, usize); 6] {
+    [
+        (ox + d, oy, w, d),
+        (ox + d + w, oy, w, d),
+        (ox, oy + d, d, h),
+        (ox + d, oy + d, w, h),
+        (ox + d + w, oy + d, d, h),
+        (ox + 2 * d + w, oy + d, w, h),
+    ]
+}
+
+/// Minecraft traite la couche de base comme opaque, alors que le shader rejette
+/// les texels d'alpha < 0,5 (utile pour la seconde couche seulement). Force
+/// alpha = 255 sur la couche de base des 6 parties du corps ; la seconde couche
+/// est laissee telle quelle.
+fn force_base_layer_opaque(rgba: &mut [u8], model: SkinModel) {
+    let arm = match model {
+        SkinModel::Classic => 4,
+        SkinModel::Slim => 3,
+    };
+    // (origine x, origine y, largeur, hauteur, profondeur) de chaque partie.
+    let parts = [
+        (0, 0, 8, 8, 8),      // tete
+        (16, 16, 8, 12, 4),   // buste
+        (40, 16, arm, 12, 4), // bras droit
+        (32, 48, arm, 12, 4), // bras gauche
+        (0, 16, 4, 12, 4),    // jambe droite
+        (16, 48, 4, 12, 4),   // jambe gauche
+    ];
+    for (ox, oy, w, h, d) in parts {
+        for (fx, fy, fw, fh) in box_faces(ox, oy, w, h, d) {
+            for y in fy..fy + fh {
+                for x in fx..fx + fw {
+                    rgba[(y * SKIN_SIZE as usize + x) * 4 + 3] = 255;
+                }
+            }
+        }
+    }
 }
 
 /// Copie un membre 16x16 avec miroir horizontal face par face.
@@ -218,6 +269,34 @@ mod tests {
         img.put_pixel(54, 20, Rgba([0, 0, 0, 255]));
         let s = decode_skin_png(&png(&img), None).unwrap();
         assert_eq!(s.model, SkinModel::Classic);
+    }
+
+    #[test]
+    fn base_layer_is_forced_opaque() {
+        let clear = RgbaImage::from_pixel(64, 64, Rgba([10, 20, 30, 0]));
+        let s = decode_skin_png(&png(&clear), None).unwrap();
+        // Couche de base : tete (devant) et buste (devant).
+        assert_eq!(px(&s, 8, 8)[3], 255);
+        assert_eq!(px(&s, 20, 20)[3], 255);
+        // Seconde couche : inchangee.
+        assert_eq!(px(&s, 40, 8)[3], 0);
+        // Coin inutilise du rectangle englobant de la tete.
+        assert_eq!(px(&s, 0, 0)[3], 0);
+        // La couleur n'est pas touchee.
+        assert_eq!(&px(&s, 8, 8)[..3], &[10, 20, 30]);
+    }
+
+    #[test]
+    fn base_layer_opacity_follows_arm_width() {
+        let clear = RgbaImage::from_pixel(64, 64, Rgba([1, 2, 3, 0]));
+        // Bras droit classique : face arriere x = 52..=55.
+        let classic = decode_skin_png(&png(&clear), Some(SkinModel::Classic)).unwrap();
+        assert_eq!(px(&classic, 55, 20)[3], 255);
+        // Slim : face arriere x = 51..=53, donc 54 et 55 sont hors de la boite.
+        let slim = decode_skin_png(&png(&clear), Some(SkinModel::Slim)).unwrap();
+        assert_eq!(px(&slim, 53, 20)[3], 255);
+        assert_eq!(px(&slim, 54, 20)[3], 0);
+        assert_eq!(px(&slim, 55, 20)[3], 0);
     }
 
     #[test]

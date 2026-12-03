@@ -3,7 +3,7 @@
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 use crate::i18n::{t, Key};
 use crate::settings::{is_safe_local_path, Settings};
-use crate::skin_loader::{read_file_limited, spawn_resolve, ResolvedSkin};
+use crate::skin_loader::{read_file_limited, spawn_load_file, spawn_resolve, SkinMessage};
 use crate::ui::{AppState, FpsMeter, FrameLimiter, SkinRequest, UiAction, TEST_POSE_AVAILABLE};
 use eframe::egui_wgpu::{self, wgpu};
 use mcv_avatar::{ArmPose, Pose};
@@ -95,7 +95,7 @@ pub struct McvApp {
     render_state: egui_wgpu::RenderState,
     renderer: Renderer,
     preview: PreviewTexture,
-    skin_rx: Option<Receiver<ResolvedSkin>>,
+    skin_rx: Option<Receiver<SkinMessage>>,
     background_rx: Option<Receiver<BackgroundMessage>>,
     settings_path: Option<PathBuf>,
     limiter: FrameLimiter,
@@ -160,8 +160,9 @@ impl McvApp {
         } else {
             Pose::NEUTRAL
         };
-        self.renderer
-            .render(&rs.device, &rs.queue, &pose, self.state.settings.mirror);
+        // Jamais de miroir dans la texture : elle alimentera aussi la camera
+        // virtuelle. Le reglage ne s'applique qu'a l'affichage de l'apercu.
+        self.renderer.render(&rs.device, &rs.queue, &pose, false);
         self.fps.tick(now);
         self.state.preview_fps = self.fps.value();
         #[cfg(feature = "smoke")]
@@ -181,6 +182,16 @@ impl McvApp {
         };
         // Remplace un chargement en cours : l'ancien thread s'arrete de lui-meme.
         self.skin_rx = Some(spawn_resolve(settings, ctx.clone()));
+    }
+
+    /// Fichier choisi par l'utilisateur : ce fichier seul, sans repli sur le
+    /// cache ni le reseau.
+    fn start_file_load(&mut self, request: SkinRequest, ctx: &egui::Context) {
+        let Some(path) = request.file.clone() else {
+            return self.start_skin_load(request, ctx);
+        };
+        self.state.begin_skin_load(&request);
+        self.skin_rx = Some(spawn_load_file(path, ctx.clone()));
     }
 
     fn start_background_load(&mut self, path: PathBuf, ctx: &egui::Context) {
@@ -206,13 +217,23 @@ impl McvApp {
         }
         if closed {
             self.skin_rx = None;
-            self.state.skin_load_finished();
+            if results.is_empty() {
+                // Le thread s'est arrete sans resultat (panique) : message visible.
+                self.state.skin_worker_gone();
+            }
         }
-        for resolved in results {
-            if self.state.on_skin_resolved(&resolved) {
-                let rs = &self.render_state;
-                self.renderer
-                    .set_skin(&rs.device, &rs.queue, &resolved.skin);
+        for message in results {
+            match message {
+                SkinMessage::Resolved(resolved) => {
+                    if self.state.on_skin_resolved(&resolved) {
+                        let rs = &self.render_state;
+                        // Le decodeur garantit 64x64 RGBA : le refus n'arrive pas.
+                        let _ = self
+                            .renderer
+                            .set_skin(&rs.device, &rs.queue, &resolved.skin);
+                    }
+                }
+                SkinMessage::FileRejected(warning) => self.state.skin_file_rejected(warning),
             }
         }
     }
@@ -235,16 +256,17 @@ impl McvApp {
         if closed {
             self.background_rx = None;
             if results.is_empty() {
-                self.state.background_failed(Key::BgUnreadable);
+                self.state.background_worker_gone();
             }
         }
         for (path, result) in results {
             match result {
                 Ok(background) => {
                     let rs = &self.render_state;
-                    self.renderer
+                    let applied = self
+                        .renderer
                         .set_background(&rs.device, &rs.queue, &background);
-                    self.state.background_loaded(path);
+                    self.state.background_applied(path, applied);
                 }
                 Err(reason) => self.state.background_failed(reason),
             }
@@ -260,7 +282,7 @@ impl McvApp {
                     .add_filter(t(lang, Key::FileDialogPng), &["png"])
                     .pick_file();
                 if let Some(request) = picked.and_then(|p| self.state.skin_file_chosen(p)) {
-                    self.start_skin_load(request, ctx);
+                    self.start_file_load(request, ctx);
                 }
             }
             UiAction::PickBackground => {
@@ -273,7 +295,9 @@ impl McvApp {
             }
             UiAction::DefaultBackground => {
                 let rs = &self.render_state;
-                self.renderer
+                // Le decor par defaut est toujours valide.
+                let _ = self
+                    .renderer
                     .set_background(&rs.device, &rs.queue, &default_background());
                 self.background_rx = None;
                 self.state.background_reset();

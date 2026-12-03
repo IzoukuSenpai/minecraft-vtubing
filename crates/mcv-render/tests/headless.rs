@@ -268,6 +268,53 @@ fn slim_skin_renders() {
     assert!(is_blue(p), "{p:?}");
 }
 
+#[test]
+fn set_skin_reports_whether_it_was_applied() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = new_renderer(gpu, &solid_background(RED), &solid_skin(GREEN));
+    assert!(r.set_skin(&gpu.device, &gpu.queue, &solid_skin(BLUE)));
+    let wrong_size = Skin {
+        rgba: vec![255; 32 * 32 * 4],
+        model: SkinModel::Classic,
+    };
+    assert!(!r.set_skin(&gpu.device, &gpu.queue, &wrong_size));
+    // Le skin precedent reste affiche.
+    let buf = render(gpu, &mut r, &Pose::NEUTRAL, false);
+    assert!(is_blue(px(&buf, W, W / 2, H / 2)));
+}
+
+#[test]
+fn set_background_reports_whether_it_was_applied() {
+    let Some(gpu) = gpu() else { return };
+    let mut r = new_renderer(gpu, &solid_background(RED), &solid_skin(GREEN));
+    assert!(r.set_background(&gpu.device, &gpu.queue, &solid_background(BLUE)));
+    let bad = [
+        Background {
+            rgba: Vec::new(),
+            width: 0,
+            height: 0,
+        },
+        // Taille de donnees incoherente avec les dimensions.
+        Background {
+            rgba: vec![0; 4],
+            width: 2,
+            height: 2,
+        },
+        // Trop grande pour la limite de decor.
+        Background {
+            rgba: Vec::new(),
+            width: 100_000,
+            height: 1,
+        },
+    ];
+    for bg in &bad {
+        assert!(!r.set_background(&gpu.device, &gpu.queue, bg));
+    }
+    // Le decor precedent reste affiche.
+    let buf = render(gpu, &mut r, &Pose::NEUTRAL, false);
+    assert!(near(px(&buf, W, 2, 2), BLUE, 2));
+}
+
 /// Position ecran (en pixels, fractionnaire) d'un point du monde, camera neutre :
 /// visee (0, 22, 0) depuis +Z, champ vertical 30 degres, cadre y = 10..34 a z = 0.
 fn project(x: f32, y: f32, z: f32, width: u32, height: u32) -> (f32, f32) {
