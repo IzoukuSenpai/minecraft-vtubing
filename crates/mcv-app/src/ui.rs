@@ -427,20 +427,25 @@ impl AppState {
         );
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let request = self.load_request();
-        let load = ui
-            .add_enabled(
-                request.is_some(),
-                egui::Button::new(t(lang, Key::LoadButton)),
-            )
-            .clicked();
+        let mut load = false;
+        ui.horizontal_wrapped(|ui| {
+            load = ui
+                .add_enabled(
+                    request.is_some(),
+                    egui::Button::new(t(lang, Key::LoadButton)),
+                )
+                .clicked();
+            if ui.button(t(lang, Key::PickFileButton)).clicked() {
+                actions.push(UiAction::PickSkinFile);
+            }
+            if self.settings.skin_file.is_some()
+                && ui.button(t(lang, Key::BackToUsername)).clicked()
+            {
+                actions.push(UiAction::LoadSkin(self.revert_request()));
+            }
+        });
         if let Some(request) = request.filter(|_| load || enter) {
             actions.push(UiAction::LoadSkin(request));
-        }
-        if ui.button(t(lang, Key::PickFileButton)).clicked() {
-            actions.push(UiAction::PickSkinFile);
-        }
-        if self.settings.skin_file.is_some() && ui.button(t(lang, Key::BackToUsername)).clicked() {
-            actions.push(UiAction::LoadSkin(self.revert_request()));
         }
         let status = self.skin_status();
         if !status.is_empty() {
@@ -449,53 +454,59 @@ impl AppState {
 
         ui.separator();
         ui.heading(t(lang, Key::BackgroundHeader));
-        if ui.button(t(lang, Key::ChooseBackground)).clicked() {
-            actions.push(UiAction::PickBackground);
-        }
-        if ui.button(t(lang, Key::DefaultBackground)).clicked() {
-            actions.push(UiAction::DefaultBackground);
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(t(lang, Key::ChooseBackground)).clicked() {
+                actions.push(UiAction::PickBackground);
+            }
+            if ui.button(t(lang, Key::DefaultBackground)).clicked() {
+                actions.push(UiAction::DefaultBackground);
+            }
+        });
         if let Some(key) = self.background_message {
             ui.label(t(lang, key));
         }
 
         ui.separator();
         ui.heading(t(lang, Key::OutputHeader));
-        ui.label(t(lang, Key::ResolutionLabel));
         let current = (self.settings.output_width, self.settings.output_height);
         let current_label = RESOLUTIONS
             .iter()
             .find(|(_, w, h)| (*w, *h) == current)
             .map_or("", |(label, _, _)| *label);
-        egui::ComboBox::from_id_salt("resolution")
-            .selected_text(current_label)
-            .show_ui(ui, |ui| {
-                for (label, width, height) in RESOLUTIONS {
-                    let selected = (width, height) == current;
-                    if ui.selectable_label(selected, label).clicked() && !selected {
-                        self.settings.output_width = width;
-                        self.settings.output_height = height;
-                        self.save.mark_dirty();
-                        actions.push(UiAction::ResizeOutput { width, height });
+        ui.horizontal(|ui| {
+            ui.label(t(lang, Key::ResolutionLabel));
+            egui::ComboBox::from_id_salt("resolution")
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    for (label, width, height) in RESOLUTIONS {
+                        let selected = (width, height) == current;
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            self.settings.output_width = width;
+                            self.settings.output_height = height;
+                            self.save.mark_dirty();
+                            actions.push(UiAction::ResizeOutput { width, height });
+                        }
                     }
-                }
-            });
-        ui.label(t(lang, Key::FpsLabel));
-        egui::ComboBox::from_id_salt("fps")
-            .selected_text(format!("{} fps", self.settings.fps))
-            .show_ui(ui, |ui| {
-                for fps in FPS_CHOICES {
-                    let selected = fps == self.settings.fps;
-                    if ui
-                        .selectable_label(selected, format!("{fps} fps"))
-                        .clicked()
-                        && !selected
-                    {
-                        self.settings.fps = fps;
-                        self.save.mark_dirty();
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label(t(lang, Key::FpsLabel));
+            egui::ComboBox::from_id_salt("fps")
+                .selected_text(format!("{} fps", self.settings.fps))
+                .show_ui(ui, |ui| {
+                    for fps in FPS_CHOICES {
+                        let selected = fps == self.settings.fps;
+                        if ui
+                            .selectable_label(selected, format!("{fps} fps"))
+                            .clicked()
+                            && !selected
+                        {
+                            self.settings.fps = fps;
+                            self.save.mark_dirty();
+                        }
                     }
-                }
-            });
+                });
+        });
         if ui
             .checkbox(&mut self.settings.mirror, t(lang, Key::MirrorCheckbox))
             .changed()
@@ -523,15 +534,22 @@ impl AppState {
 
         ui.separator();
         ui.heading(t(lang, Key::AboutHeader));
-        ui.label(format!(
-            "Minecraft VTubing - {} {}",
-            t(lang, Key::AboutVersion),
-            env!("CARGO_PKG_VERSION")
-        ));
-        ui.label(t(lang, Key::AboutCredit));
-        ui.label(t(lang, Key::AboutNiam));
-        ui.label(t(lang, Key::AboutMojang));
-        ui.label(t(lang, Key::AboutLicense));
+        ui.label(
+            egui::RichText::new(format!(
+                "Minecraft VTubing - {} {}",
+                t(lang, Key::AboutVersion),
+                env!("CARGO_PKG_VERSION")
+            ))
+            .small(),
+        );
+        for key in [
+            Key::AboutCredit,
+            Key::AboutNiam,
+            Key::AboutMojang,
+            Key::AboutLicense,
+        ] {
+            ui.label(egui::RichText::new(t(lang, key)).small());
+        }
     }
 }
 
