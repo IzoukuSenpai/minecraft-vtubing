@@ -653,6 +653,14 @@ impl TrackerHandle {
         lock(&self.shared.snapshot).clone()
     }
 
+    /// Lecteur de la derniere pose, utilisable depuis un autre thread (le thread de
+    /// rendu) : la sortie de la camera virtuelle suit la personne meme quand la fenetre
+    /// est reduite et que l'interface ne tourne plus. Seule la pose sort, jamais l'image.
+    pub fn pose_reader(&self) -> Arc<dyn Fn() -> Pose + Send + Sync> {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move || lock(&shared.snapshot).pose)
+    }
+
     /// Un changement de webcam rouvre la webcam (une fois).
     pub fn set_config(&self, config: TrackerConfig) {
         lock(&self.shared.control).config = config;

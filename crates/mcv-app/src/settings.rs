@@ -45,6 +45,10 @@ pub struct Settings {
     pub smoothing: f32,
     pub track_head: bool,
     pub track_arms: bool,
+    /// Demarrer la camera virtuelle au lancement. Faux par defaut : la camera n'est jamais
+    /// demarree sans action explicite de l'utilisateur. L'etat marche/arret courant n'est
+    /// pas persiste.
+    pub vcam_autostart: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -70,6 +74,7 @@ impl Default for Settings {
             smoothing: DEFAULT_SMOOTHING,
             track_head: true,
             track_arms: true,
+            vcam_autostart: false,
         }
     }
 }
@@ -334,6 +339,7 @@ camera_index = 99999
             smoothing: 0.8,
             track_head: false,
             track_arms: false,
+            vcam_autostart: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -404,6 +410,18 @@ camera_index = 99999
             ..Settings::default()
         };
         assert_eq!(Settings::load(&path), expected);
+    }
+
+    #[test]
+    fn settings_vcam_fields_are_sanitized() {
+        // Absent (fichier d'une version precedente) ou de mauvais type : la
+        // camera ne demarre jamais toute seule.
+        let (_dir, path) = settings_file(b"mirror = false\n");
+        assert!(!Settings::load(&path).vcam_autostart);
+        let (_dir, path) = settings_file(b"vcam_autostart = \"oui\"\n");
+        assert!(!Settings::load(&path).vcam_autostart);
+        let (_dir, path) = settings_file(b"vcam_autostart = true\n");
+        assert!(Settings::load(&path).vcam_autostart);
     }
 
     #[test]

@@ -1,0 +1,40 @@
+[package]
+name = "mcv-vcam"
+description = "DLL COM : source Media Foundation de la camera virtuelle Minecraft VTubing, chargee par le Frame Server de Windows (AzurHOSTS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mcv_vcam"
+# `rlib` en plus : les modules purs et les tests COM en processus s'executent
+# sans charger la DLL.
+crate-type = ["cdylib", "rlib"]
+
+# `unsafe` est confine au module `com` (frontiere COM / Media Foundation). Le
+# lint de workspace `forbid` ne peut pas etre leve par crate : ce crate declare
+# sa propre table (`deny`, avec `#[allow(unsafe_code)]` sur `mod com` seul).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+# Chaque bloc `unsafe` : un seul appel/operation, precede d'un `// SAFETY:`.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+mcv-ipc = { version = "0.3.0", path = "../mcv-ipc" }
+mcv-nv12 = { version = "0.3.0", path = "../mcv-nv12" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "=0.101.0"
+windows = { version = "=0.101.0", default-features = false, features = [
+  "Win32_Foundation",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+] }

@@ -1,21 +1,35 @@
-//! Application eframe : rendu de l'apercu, chargements en thread, sauvegarde.
+//! Application eframe : apercu du rendu (fait par le thread de rendu), chargements
+//! en thread, sauvegarde.
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 use crate::i18n::{t, Key};
+use crate::link::FrameLink;
+use crate::render_worker::{
+    dedicated_device, PoseSource, PreviewImage, RenderCommand, RenderWorker,
+};
 use crate::settings::{is_safe_local_path, Settings};
 use crate::skin_loader::{read_file_limited, spawn_load_file, spawn_resolve, SkinMessage};
 use crate::tracker::{
     resolve_camera, CameraChoice, SlotState, TrackerConfig, TrackerHandle, TrackerSlot,
     TrackerSnapshot, TrackerStatus,
 };
-use crate::ui::{AppState, FpsMeter, FrameLimiter, SkinRequest, UiAction};
+use crate::ui::{AppState, SkinRequest, UiAction};
+use crate::vcam_ui::VcamAction;
 use eframe::egui_wgpu::{self, wgpu};
+use mcv_avatar::Pose;
 use mcv_capture::CameraInfo;
-use mcv_render::{decode_background, default_background, Background, RenderError, Renderer};
+use mcv_render::{decode_background, default_background, Background, RenderError};
 use mcv_skin::SkinError;
+use mcv_vcam_client::{VcamController, VcamError, VcamStatus, VirtualCameraBackend};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// Intervalle de reveil de l'interface tant que la fenetre est visible : il
+/// entretient le battement lu par le thread de rendu (qui, lui, reveille
+/// l'interface a chaque image d'apercu).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Taille maximale d'une image de decor lue (au-dela, elle est refusee).
 const MAX_BACKGROUND_BYTES: usize = 64 * 1024 * 1024;
@@ -52,6 +66,10 @@ fn spawn_background_load(path: PathBuf, ctx: egui::Context) -> Receiver<Backgrou
             ctx.request_repaint();
         });
     rx
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Reglages de suivi transmis au thread.
@@ -103,37 +121,178 @@ fn spawn_camera_list(ctx: egui::Context) -> Receiver<Vec<CameraInfo>> {
     rx
 }
 
-/// Identifiant egui de l'apercu : egui lit directement la vue `Rgba8Unorm` de la
-/// texture de sortie du rendu (memes octets, aucune conversion sRGB, aucune copie).
+/// Camera virtuelle factice : test de fumee (CI) et systemes autres que Windows.
+/// Ne touche jamais `MFCreateVirtualCamera` ; l'interface affiche "non geree".
+struct NoCamera;
+
+impl VirtualCameraBackend for NoCamera {
+    fn is_supported(&self) -> bool {
+        false
+    }
+    fn is_installed(&self) -> bool {
+        false
+    }
+    fn start(&mut self) -> Result<(), VcamError> {
+        Err(VcamError::Hresult(mcv_vcam_client::hresult::E_FAIL))
+    }
+    fn stop(&mut self) {}
+    fn remove_stale(&mut self) {}
+}
+
+/// Le vrai backend Media Foundation n'est utilise que hors test de fumee.
+fn use_real_camera(smoke_mode: bool) -> bool {
+    cfg!(windows) && !smoke_mode
+}
+
+/// Controleur de la camera virtuelle (thread dedie, jamais d'appel bloquant
+/// depuis l'interface). `wake` reveille l'interface a chaque changement d'etat.
+fn spawn_vcam(smoke_mode: bool, ctx: &egui::Context) -> VcamController {
+    let ctx = ctx.clone();
+    let wake: Box<dyn Fn() + Send> = Box::new(move || ctx.request_repaint());
+    #[cfg(windows)]
+    {
+        if use_real_camera(smoke_mode) {
+            return VcamController::spawn(mcv_vcam_client::MfBackend::new(), wake);
+        }
+    }
+    let _ = smoke_mode;
+    VcamController::spawn(NoCamera, wake)
+}
+
+/// Lien vers la section partagee de la camera et son puits d'images. Hors
+/// Windows et en test de fumee, l'ouverture echoue toujours (rien n'est ecrit).
+fn frame_link(smoke_mode: bool) -> (FrameLink, Box<dyn crate::render_worker::FrameSink>) {
+    #[cfg(windows)]
+    {
+        if use_real_camera(smoke_mode) {
+            return FrameLink::new(crate::link::VerifiedOpener);
+        }
+    }
+    let _ = smoke_mode;
+    FrameLink::new(crate::link::NoSection)
+}
+
+/// Source de pose du thread de rendu : le lecteur du suivi quand il tourne
+/// (independant de l'interface), sinon la pose posee par l'interface.
+struct PoseLink {
+    fallback: Pose,
+    live: Option<PoseSource>,
+}
+
+/// Apercu : texture `Rgba8Unorm` sur le device d'egui, remplie avec les octets
+/// (deja sRGB) lus du rendu par son thread. Le rendu a son propre device : rien
+/// n'est soumis au device d'egui depuis un autre thread.
+#[derive(Default)]
 struct PreviewTexture {
-    id: egui::TextureId,
+    /// Tampon echange avec le thread de rendu (aucune allocation par image).
+    image: PreviewImage,
+    texture: Option<(wgpu::Texture, egui::TextureId)>,
 }
 
 impl PreviewTexture {
-    fn new(rs: &egui_wgpu::RenderState, view: &wgpu::TextureView) -> Self {
-        let id =
-            rs.renderer
-                .write()
-                .register_native_texture(&rs.device, view, wgpu::FilterMode::Linear);
-        PreviewTexture { id }
+    /// `None` tant qu'aucune image n'est arrivee.
+    fn id(&self) -> Option<egui::TextureId> {
+        self.texture.as_ref().map(|(_, id)| *id)
     }
 
-    /// Nouvelle vue (apres un redimensionnement) sous le meme identifiant egui.
-    fn update(&self, rs: &egui_wgpu::RenderState, view: &wgpu::TextureView) {
-        rs.renderer.write().update_egui_texture_from_wgpu_texture(
-            &rs.device,
-            view,
-            wgpu::FilterMode::Linear,
-            self.id,
-        );
+    /// Reprend la derniere image du thread de rendu, s'il y en a une nouvelle,
+    /// et l'envoie dans la texture (recreee si la taille a change, sous le
+    /// meme identifiant egui).
+    fn refresh(&mut self, rs: &egui_wgpu::RenderState, worker: &RenderWorker) {
+        if !worker.take_preview(&mut self.image) {
+            return;
+        }
+        let (width, height) = (self.image.width, self.image.height);
+        let max = rs.device.limits().max_texture_dimension_2d;
+        let expected = u64::from(width) * u64::from(height) * 4;
+        if width == 0
+            || height == 0
+            || width > max
+            || height > max
+            || self.image.rgba.len() as u64 != expected
+        {
+            return;
+        }
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let reusable = self
+            .texture
+            .as_ref()
+            .is_some_and(|(texture, _)| texture.size() == extent);
+        if !reusable {
+            let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mcv preview"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // Octets affiches tels quels : aucune conversion sRGB.
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let id = match self.texture.take() {
+                Some((_, id)) => {
+                    rs.renderer.write().update_egui_texture_from_wgpu_texture(
+                        &rs.device,
+                        &view,
+                        wgpu::FilterMode::Linear,
+                        id,
+                    );
+                    id
+                }
+                None => rs.renderer.write().register_native_texture(
+                    &rs.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                ),
+            };
+            self.texture = Some((texture, id));
+        }
+        if let Some((texture, _)) = &self.texture {
+            rs.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.image.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                extent,
+            );
+        }
     }
+}
+
+/// Ouvre la page Confidentialite > Camera de Windows (chaine fixe, hors du
+/// thread d'interface).
+fn open_privacy_settings() {
+    #[cfg(windows)]
+    mcv_vcam_client::open_privacy_settings(|_| {});
 }
 
 pub struct McvApp {
     state: AppState,
     render_state: egui_wgpu::RenderState,
-    renderer: Renderer,
+    /// Le rendu vit dans son thread : l'interface n'en garde que l'apercu.
+    worker: RenderWorker,
     preview: PreviewTexture,
+    /// Pose lue par le thread de rendu a chaque image (verrou tenu le temps d'une copie).
+    pose: Arc<Mutex<PoseLink>>,
+    /// Camera virtuelle : cycle de vie cote Windows, et lien vers sa section partagee.
+    vcam: VcamController,
+    link: FrameLink,
+    /// Cadence transmise au thread de rendu.
+    sent_fps: Option<u32>,
     skin_rx: Option<Receiver<SkinMessage>>,
     background_rx: Option<Receiver<BackgroundMessage>>,
     camera_rx: Option<Receiver<Vec<CameraInfo>>>,
@@ -146,8 +305,6 @@ pub struct McvApp {
     snapshot: TrackerSnapshot,
     dll_dir: PathBuf,
     settings_path: Option<PathBuf>,
-    limiter: FrameLimiter,
-    fps: FpsMeter,
     #[cfg(feature = "smoke")]
     smoke: Option<crate::smoke::Smoke>,
 }
@@ -162,24 +319,61 @@ impl McvApp {
             .wgpu_render_state
             .clone()
             .ok_or("wgpu render state unavailable")?;
-        let renderer = Renderer::new(
-            &render_state.device,
-            &render_state.queue,
-            settings.output_width,
-            settings.output_height,
+        let pose = Arc::new(Mutex::new(PoseLink {
+            fallback: Pose::NEUTRAL,
+            live: None,
+        }));
+        let pose_source: PoseSource = {
+            let pose = Arc::clone(&pose);
+            Arc::new(move || {
+                // Le lecteur est clone hors du verrou du suivi : jamais deux verrous a la fois.
+                let (live, fallback) = {
+                    let link = lock(&pose);
+                    (link.live.clone(), link.fallback)
+                };
+                live.map_or(fallback, |read| read())
+            })
+        };
+        // Le thread de rendu a son propre device, sur l'adaptateur de la fenetre :
+        // wgpu refuse de reconfigurer la surface (redimensionnement) pendant
+        // qu'un autre thread soumet du travail au meme device.
+        let (device, queue) =
+            dedicated_device(&render_state.adapter).ok_or("render device unavailable")?;
+        let worker = RenderWorker::spawn(
+            device,
+            queue,
+            (settings.output_width, settings.output_height),
+            pose_source,
+            cc.egui_ctx.clone(),
         );
-        let preview = PreviewTexture::new(&render_state, renderer.output_view_unorm());
-        let now = Instant::now();
         #[cfg(feature = "smoke")]
         let smoke = {
             let info = render_state.adapter.get_info();
             crate::smoke::Smoke::from_env(format!("{} ({:?})", info.name, info.backend))
         };
+        #[cfg(feature = "smoke")]
+        let smoke_mode = smoke.is_some();
+        #[cfg(not(feature = "smoke"))]
+        let smoke_mode = false;
+        // Le puits ne recoit que le rendu synthetique ; il reste inactif tant que la
+        // camera n'est pas demarree.
+        let (link, sink) = frame_link(smoke_mode);
+        let _ = worker.send(RenderCommand::SetSink(Some(sink)));
+        let vcam = spawn_vcam(smoke_mode, &cc.egui_ctx);
+        // Reste d'une session precedente (plantage) : retrait preventif, asynchrone.
+        vcam.cleanup_stale();
+        if settings.vcam_autostart && use_real_camera(smoke_mode) {
+            vcam.start();
+        }
         let mut app = McvApp {
             state: AppState::new(settings),
             render_state,
-            renderer,
-            preview,
+            worker,
+            preview: PreviewTexture::default(),
+            pose,
+            vcam,
+            link,
+            sent_fps: None,
             skin_rx: None,
             background_rx: None,
             camera_rx: None,
@@ -190,12 +384,9 @@ impl McvApp {
             snapshot: TrackerSnapshot::off(),
             dll_dir: exe_dir(),
             settings_path,
-            limiter: FrameLimiter::default(),
-            fps: FpsMeter::new(now),
             #[cfg(feature = "smoke")]
             smoke,
         };
-        app.draw_preview(now);
 
         // Pas de webcam sur la CI : le test de fumee n'enumere rien.
         #[cfg(feature = "smoke")]
@@ -220,24 +411,6 @@ impl McvApp {
             app.start_background_load(path, &cc.egui_ctx);
         }
         Ok(app)
-    }
-
-    /// Rend une image dans la texture de sortie, que egui affiche directement.
-    fn draw_preview(&mut self, now: Instant) {
-        let rs = &self.render_state;
-        // Pose::NEUTRAL quand le suivi est coupe (le snapshot "off" la porte).
-        let pose = self.snapshot.pose;
-        // Jamais de miroir dans la texture : elle alimentera aussi la camera
-        // virtuelle. Le reglage ne s'applique qu'a l'affichage de l'apercu.
-        self.renderer.render(&rs.device, &rs.queue, &pose, false);
-        self.fps.tick(now);
-        self.state.preview_fps = self.fps.value();
-        #[cfg(feature = "smoke")]
-        {
-            if let Some(smoke) = self.smoke.as_mut() {
-                smoke.frame_rendered();
-            }
-        }
     }
 
     fn start_skin_load(&mut self, request: SkinRequest, ctx: &egui::Context) {
@@ -293,11 +466,8 @@ impl McvApp {
             match message {
                 SkinMessage::Resolved(resolved) => {
                     if self.state.on_skin_resolved(&resolved) {
-                        let rs = &self.render_state;
-                        // Le decodeur garantit 64x64 RGBA : le refus n'arrive pas.
-                        let _ = self
-                            .renderer
-                            .set_skin(&rs.device, &rs.queue, &resolved.skin);
+                        // Le decodeur garantit 64x64 RGBA : le rendu ne le refuse pas.
+                        let _ = self.worker.send(RenderCommand::SetSkin(resolved.skin));
                     }
                 }
                 SkinMessage::FileRejected(warning) => self.state.skin_file_rejected(warning),
@@ -329,10 +499,8 @@ impl McvApp {
         for (path, result) in results {
             match result {
                 Ok(background) => {
-                    let rs = &self.render_state;
-                    let applied = self
-                        .renderer
-                        .set_background(&rs.device, &rs.queue, &background);
+                    let applied = self.worker.accepts_background(&background)
+                        && self.worker.send(RenderCommand::SetBackground(background));
                     self.state.background_applied(path, applied);
                 }
                 Err(reason) => self.state.background_failed(reason),
@@ -403,10 +571,17 @@ impl McvApp {
                 if self.tracker_config != Some(config) {
                     tracker.set_config(config);
                 }
+                if self.tracker_config.is_none() {
+                    // Nouveau suivi : le thread de rendu lit sa pose directement.
+                    lock(&self.pose).live = Some(tracker.pose_reader());
+                }
                 self.tracker_config = Some(config);
                 self.snapshot = tracker.snapshot();
             }
             None => {
+                if self.tracker_config.is_some() {
+                    lock(&self.pose).live = None;
+                }
                 self.tracker_config = None;
                 self.snapshot = TrackerSnapshot::off();
             }
@@ -423,6 +598,8 @@ impl McvApp {
             self.snapshot.status
         };
         self.snapshot.status = status;
+        // Pose::NEUTRAL quand le suivi est coupe (le snapshot "off" la porte).
+        lock(&self.pose).fallback = self.snapshot.pose;
         self.state
             .set_tracker(self.snapshot.status, self.snapshot.keypoints);
     }
@@ -448,11 +625,10 @@ impl McvApp {
                 }
             }
             UiAction::DefaultBackground => {
-                let rs = &self.render_state;
                 // Le decor par defaut est toujours valide.
                 let _ = self
-                    .renderer
-                    .set_background(&rs.device, &rs.queue, &default_background());
+                    .worker
+                    .send(RenderCommand::SetBackground(default_background()));
                 self.background_rx = None;
                 self.state.background_reset();
             }
@@ -467,13 +643,19 @@ impl McvApp {
                     tracker.recenter();
                 }
             }
+            UiAction::Vcam(action) => match action {
+                VcamAction::Start => self.vcam.start(),
+                VcamAction::Stop => {
+                    self.link.set_enabled(false);
+                    self.vcam.stop();
+                }
+                VcamAction::SetPaused(paused) => self.link.set_paused(paused),
+                VcamAction::OpenPrivacySettings => open_privacy_settings(),
+            },
             UiAction::ResizeOutput { width, height } => {
-                self.renderer
-                    .resize(&self.render_state.device, width, height);
-                self.preview
-                    .update(&self.render_state, self.renderer.output_view_unorm());
-                // Evite une image de texture non initialisee.
-                self.draw_preview(Instant::now());
+                // Les images suivantes arrivent a la nouvelle taille : `sync_preview`
+                // recree alors la texture de l'apercu.
+                let _ = self.worker.send(RenderCommand::Resize { width, height });
             }
         }
     }
@@ -496,19 +678,38 @@ impl McvApp {
         }
     }
 
-    /// Rend l'apercu si une image est due, et programme la suivante.
-    fn render_if_due(&mut self, ctx: &egui::Context, now: Instant) {
-        // Fenetre reduite ou masquee : aucun rendu.
+    /// Etat de la camera virtuelle : le lien n'ecrit dans la section que lorsque
+    /// Windows a reellement demarre la camera.
+    fn sync_vcam(&mut self) {
+        let status = self.vcam.status();
+        self.link.set_enabled(status == VcamStatus::Started);
+        self.state.vcam.link = self.link.status();
+        self.state.vcam.status = status;
+    }
+
+    /// Tient l'apercu a jour : cadence transmise au thread de rendu, derniere
+    /// image envoyee dans la texture, battement "fenetre visible".
+    fn sync_preview(&mut self, ctx: &egui::Context) {
+        let fps = self.state.settings.fps.max(1);
+        if self.sent_fps != Some(fps) && self.worker.send(RenderCommand::SetFps(fps)) {
+            self.sent_fps = Some(fps);
+        }
+        self.preview.refresh(&self.render_state, &self.worker);
+        let stats = self.worker.stats();
+        self.state.preview_fps = stats.render_fps;
+        #[cfg(feature = "smoke")]
+        {
+            if let Some(smoke) = self.smoke.as_mut() {
+                smoke.set_frames(stats.frames_rendered);
+            }
+        }
+        // Fenetre reduite ou masquee : pas de battement, donc ni rendu ni copie
+        // pour l'apercu (le thread ne rend alors que si un puits veut des images).
         if ctx.input(|i| i.viewport().visible()) == Some(false) {
             return;
         }
-        let fps = self.state.settings.fps.max(1);
-        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        if self.limiter.due(now, interval) {
-            self.draw_preview(now);
-        }
-        let wait = self.limiter.until_due(Instant::now());
-        ctx.request_repaint_after(wait.max(Duration::from_millis(1)));
+        self.worker.ui_heartbeat();
+        ctx.request_repaint_after(HEARTBEAT_INTERVAL);
     }
 }
 
@@ -520,9 +721,10 @@ impl eframe::App for McvApp {
         self.poll_background();
         self.poll_cameras();
         self.sync_tracker(&ctx);
-        self.render_if_due(&ctx, now);
+        self.sync_vcam();
+        self.sync_preview(&ctx);
 
-        let preview = Some(self.preview.id);
+        let preview = self.preview.id();
         for action in self.state.show(ui, preview) {
             self.handle(action, &ctx);
         }
@@ -542,8 +744,15 @@ impl eframe::App for McvApp {
     }
 
     fn on_exit(&mut self) {
+        // Camera virtuelle : plus aucune image, puis retrait (le `Drop` du controleur
+        // attend au plus 3 s). Un plantage la fait disparaitre de lui-meme (duree de
+        // vie Session).
+        self.link.set_enabled(false);
+        self.vcam.stop();
         // Libere la webcam avant de quitter (attente bornee a 2 s).
         self.slot.shutdown();
+        // Arrete le thread de rendu (attente bornee a 2 s).
+        self.worker.shutdown();
         if let Some(settings) = self.state.save_flush() {
             self.write_settings(&settings);
         }
@@ -554,6 +763,16 @@ impl eframe::App for McvApp {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn smoke_mode_never_uses_the_real_backend() {
+        assert!(!use_real_camera(true));
+        assert_eq!(use_real_camera(false), cfg!(windows));
+        // Le backend factice ne demarre jamais rien.
+        let mut none = NoCamera;
+        assert!(!none.is_supported() && !none.is_installed());
+        assert!(none.start().is_err());
+    }
 
     fn png_bytes() -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255]));

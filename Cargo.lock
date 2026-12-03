@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "mcv-app"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "directories",
@@ -1317,9 +1317,12 @@ dependencies = [
  "image",
  "mcv-avatar",
  "mcv-capture",
+ "mcv-ipc",
+ "mcv-nv12",
  "mcv-render",
  "mcv-skin",
  "mcv-tracking",
+ "mcv-vcam-client",
  "rfd",
  "serde",
  "tempfile",
@@ -1328,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "mcv-avatar"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1337,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "mcv-capture"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "nokhwa",
@@ -1346,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "mcv-ipc"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "sha2",
  "thiserror 2.0.21",
@@ -1355,14 +1358,14 @@ dependencies = [
 
 [[package]]
 name = "mcv-nv12"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "mcv-render"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1376,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "mcv-skin"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "directories",
@@ -1391,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "mcv-tracking"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "mcv-avatar",
@@ -1402,8 +1405,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcv-vcam"
+version = "0.3.0"
+dependencies = [
+ "mcv-ipc",
+ "mcv-nv12",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "mcv-vcam-client"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "mcv-ipc",
  "thiserror 2.0.21",
@@ -1412,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "mcv-vcam-setup"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "mcv-ipc",
  "thiserror 2.0.21",

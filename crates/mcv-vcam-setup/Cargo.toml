@@ -24,7 +24,7 @@ path = "src/main.rs"
 unsafe_code = "deny"
 
 [dependencies]
-mcv-ipc = { version = "0.1.0", path = "../mcv-ipc" }
+mcv-ipc = { version = "0.3.0", path = "../mcv-ipc" }
 thiserror = "2.0.21"
 
 # `windows` (et non `windows-sys`) : meme pin exact que le reste du jalon (deja

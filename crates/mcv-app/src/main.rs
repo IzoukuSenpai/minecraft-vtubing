@@ -10,12 +10,15 @@ compile_error!("la feature `smoke` n'est autorisee qu'en build debug");
 
 mod app;
 mod i18n;
+mod link;
+mod render_worker;
 mod settings;
 mod skin_loader;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod tracker;
 mod ui;
+mod vcam_ui;
 
 use app::McvApp;
 use i18n::{t, Key};

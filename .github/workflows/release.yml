@@ -66,8 +66,43 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
+      # ONNX Runtime (suivi du corps) : paquet et DLL verifies par empreinte,
+      # avec les avis de licence du paquet. Necessaire aux tests et a l'installeur.
+      - name: Fetch ONNX Runtime
+        shell: pwsh
+        run: ./.github/scripts/fetch-onnxruntime.ps1 -OutDir "$env:RUNNER_TEMP/ort" -WithNotices
+
+      # Same guards as CI, before anything is built for shipping.
+      - name: Guard unsafe boundaries
+        shell: pwsh
+        run: ./scripts/check-unsafe.ps1
+      - name: Guard virtual camera DLL forbidden APIs
+        shell: pwsh
+        run: ./scripts/check-vcam-forbidden-apis.ps1
+
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p mcv-app
+        env:
+          MCV_ORT_DIR: ${{ runner.temp }}/ort
+      - run: cargo build --release --locked -p mcv-app -p mcv-vcam -p mcv-vcam-setup
+
+      - name: Virtual camera DLL exports and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = (Resolve-Path target/release/mcv_vcam.dll).Path
+          $env:MCV_VCAM_DLL = $dll
+          cargo test --locked -p mcv-vcam --test exports
+          if ($LASTEXITCODE -ne 0) { throw 'unexpected exports in mcv_vcam.dll' }
+          # Trace only (job log), not a release artifact.
+          Write-Host "mcv_vcam.dll SHA-256: $((Get-FileHash $dll -Algorithm SHA256).Hash.ToLower())"
+
+      - name: Stage ONNX Runtime next to the app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item "$env:RUNNER_TEMP/ort/onnxruntime.dll" target/release/onnxruntime.dll
+          Copy-Item "$env:RUNNER_TEMP/ort/ONNXRUNTIME-LICENSE.txt" target/release/ONNXRUNTIME-LICENSE.txt
+          Copy-Item "$env:RUNNER_TEMP/ort/ONNXRUNTIME-ThirdPartyNotices.txt" target/release/ONNXRUNTIME-ThirdPartyNotices.txt
 
       # Third-party license notices, shipped next to the app by the installer.
       - name: Install cargo-about
@@ -77,7 +112,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo about generate --locked --manifest-path crates/mcv-app/Cargo.toml --config about.toml --fail --output-file THIRD-PARTY-LICENSES.html about.hbs
+          # --workspace: the page covers the three shipped binaries (app, camera DLL, setup helper).
+          cargo about generate --locked --workspace --config about.toml --fail --output-file THIRD-PARTY-LICENSES.html about.hbs
           if ($LASTEXITCODE -ne 0) { throw "cargo about failed with exit code $LASTEXITCODE" }
           if (-not (Test-Path THIRD-PARTY-LICENSES.html)) { throw 'THIRD-PARTY-LICENSES.html was not generated' }
           $html = Get-Content THIRD-PARTY-LICENSES.html -Raw
@@ -86,6 +122,8 @@ jobs:
           foreach ($id in 'OFL-1.1', 'Ubuntu-font-1.0') {
             if ($html -notmatch [regex]::Escape("id=`"$id`"")) { throw "License $id missing from THIRD-PARTY-LICENSES.html" }
           }
+          # The camera DLL derives from VCamSample (MIT): its notice must be in the page.
+          if ($html -notmatch 'VCamSample' -or $html -notmatch 'Simon Mourier') { throw 'VCamSample notice missing from THIRD-PARTY-LICENSES.html' }
           Get-Content THIRD-PARTY-LICENSES.html | Select-String -Pattern '<li><a href="#' | ForEach-Object { $_.Line }
 
       - name: Ensure Inno Setup

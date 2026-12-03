@@ -19,7 +19,7 @@ unsafe_code = "deny"
 test-clsid = []
 
 [dependencies]
-mcv-ipc = { version = "0.1.0", path = "../mcv-ipc" }
+mcv-ipc = { version = "0.3.0", path = "../mcv-ipc" }
 thiserror = "2.0.21"
 
 [target.'cfg(windows)'.dependencies]

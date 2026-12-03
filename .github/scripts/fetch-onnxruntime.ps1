@@ -2,7 +2,8 @@
 # puis la taille et le SHA-256 de la DLL (echec sinon) et extrait onnxruntime.dll dans -OutDir.
 # Reutilisable par release.yml et en local (dossier temporaire du systeme si RUNNER_TEMP est absent).
 # Developped by AzurHOSTS.com and powered by AzurWare.fr.
-param([Parameter(Mandatory = $true)][string]$OutDir)
+# -WithNotices : extrait aussi LICENSE et ThirdPartyNotices.txt du paquet (livres par l'installeur).
+param([Parameter(Mandatory = $true)][string]$OutDir, [switch]$WithNotices)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $lockPath = Join-Path $PSScriptRoot '..\..\third_party\onnxruntime.lock'
@@ -37,6 +38,15 @@ try {
         if ($entry.Length -ne [long]$lock.dll_size) { throw "dll size mismatch: $($entry.Length)" }
         $dest = Join-Path (Resolve-Path $OutDir) 'onnxruntime.dll'
         [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
+        if ($WithNotices) {
+            foreach ($pair in @(@('LICENSE', 'ONNXRUNTIME-LICENSE.txt'), @('ThirdPartyNotices.txt', 'ONNXRUNTIME-ThirdPartyNotices.txt'))) {
+                $notice = $zip.GetEntry($pair[0])
+                if ($null -eq $notice) { throw "notice not found in package: $($pair[0])" }
+                if ($notice.Length -le 0 -or $notice.Length -gt 4MB) { throw "unexpected notice size: $($pair[0])" }
+                $noticeDest = Join-Path (Resolve-Path $OutDir) $pair[1]
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($notice, $noticeDest, $true)
+            }
+        }
     } finally { $zip.Dispose() }
     $dll = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLowerInvariant()
     if ($dll -ne $lock.dll_sha256) { Remove-Item $dest; throw "dll SHA-256 mismatch: $dll" }

@@ -12,8 +12,8 @@ workspace = true
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = "0.34.3"
-mcv-avatar = { version = "0.1.0", path = "../mcv-avatar" }
-mcv-skin = { version = "0.1.0", path = "../mcv-skin" }
+mcv-avatar = { version = "0.3.0", path = "../mcv-avatar" }
+mcv-skin = { version = "0.3.0", path = "../mcv-skin" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 thiserror = "2.0.21"
 wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl", "std"] }
