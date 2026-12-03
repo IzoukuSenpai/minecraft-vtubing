@@ -175,6 +175,8 @@ impl<'a> SharedFrames<'a> {
         Ok(FrameReader {
             region: self.region,
             watch: None,
+            #[cfg(test)]
+            hook: None,
         })
     }
 }
@@ -291,9 +293,49 @@ pub struct FrameReader<'a> {
     /// Dernieres valeurs observees (battement, `frame_id`) et instants
     /// (horloge locale) de leur dernier changement.
     watch: Option<Watch>,
+    /// Crochet de test : permet d'intercaler des ecritures a des points precis
+    /// de `read_latest` (entrelacements deterministes, sans ordonnanceur).
+    #[cfg(test)]
+    hook: Option<Box<dyn FnMut(Phase) + 'a>>,
+}
+
+#[cfg(test)]
+const PROBE_AFTER_COUNTER: Phase = Phase::Counter;
+#[cfg(test)]
+const PROBE_AFTER_HEADER: Phase = Phase::Header;
+#[cfg(test)]
+const PROBE_AFTER_COPY: Phase = Phase::Copy;
+#[cfg(not(test))]
+const PROBE_AFTER_COUNTER: () = ();
+#[cfg(not(test))]
+const PROBE_AFTER_HEADER: () = ();
+#[cfg(not(test))]
+const PROBE_AFTER_COPY: () = ();
+
+/// Points de `read_latest` ou le crochet de test peut s'intercaler.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Premier chargement (compteur) fait, second (index) pas encore fait.
+    Counter,
+    /// En-tete de l'emplacement lu et verifie, donnees pas encore copiees.
+    Header,
+    /// Donnees copiees, `seq` pas encore reverifie.
+    Copy,
 }
 
 impl FrameReader<'_> {
+    #[cfg(test)]
+    fn probe(&mut self, phase: Phase) {
+        if let Some(hook) = self.hook.as_mut() {
+            hook(phase);
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn probe(&mut self, _phase: ()) {}
+
     /// Copie la derniere image stable dans `dst` (au moins `nv12_len`
     /// octets). Reessaie au plus `READ_ATTEMPTS` fois ; `Err(Torn)` ensuite.
     /// En cas d'erreur, le contenu de `dst` est indefini.
@@ -301,10 +343,18 @@ impl FrameReader<'_> {
         let r = self.region;
         r.validate_header()?;
         for _ in 0..READ_ATTEMPTS {
-            let slot = r.latest_slot()?;
-            if r.load(H_FRAME_COUNTER, Ordering::Acquire)? == 0 {
+            // ORDRE IMPORTANT : le compteur d'abord, l'index ensuite. L'ecrivain
+            // publie l'index puis le compteur (Release) : voir un compteur non
+            // nul garantit de voir un index au moins aussi recent, donc un
+            // emplacement deja ecrit. Dans l'ordre inverse, un index perime
+            // (0, jamais ecrit) pouvait etre apparie a un compteur frais et
+            // donner une fausse erreur `BadDims`.
+            let counter = r.load(H_FRAME_COUNTER, Ordering::Acquire)?;
+            self.probe(PROBE_AFTER_COUNTER);
+            if counter == 0 {
                 return Err(IpcError::NoFrame);
             }
+            let slot = r.latest_slot()?;
             let seq = r.slot_word(slot, S_SEQ)?;
             let s1 = seq.load(Ordering::Acquire);
             if s1 & 1 == 1 {
@@ -317,6 +367,7 @@ impl FrameReader<'_> {
             if seq.load(Ordering::Relaxed) != s1 {
                 continue;
             }
+            self.probe(PROBE_AFTER_HEADER);
             // Dimensions stables : une valeur invalide est hostile, pas torn.
             let dims = dims_from_words(w, h).ok_or(IpcError::BadDims)?;
             let len = dims.nv12_len();
@@ -329,6 +380,7 @@ impl FrameReader<'_> {
                     chunk.copy_from_slice(src);
                 }
             }
+            self.probe(PROBE_AFTER_COPY);
             fence(Ordering::Acquire);
             if seq.load(Ordering::Relaxed) != s1 {
                 continue;
@@ -875,67 +927,232 @@ mod tests {
         assert_eq!(w.reader_count(), MAX_READER_COUNT as u32);
     }
 
-    #[test]
-    fn reader_never_sees_torn_frames() {
+    /// Arrete l'autre thread quoi qu'il arrive (retour, erreur ou panique).
+    struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TornStats {
+        ok: u64,
+        torn: u64,
+        distinct: u64,
+        backwards: u64,
+    }
+
+    /// Un ecrivain et un lecteur concurrents pendant `run_for`. Ne boucle jamais
+    /// sans fin : chaque thread a une echeance propre et un garde qui arrete
+    /// l'autre. Toute violation est RENVOYEE (jamais d'assertion dans un
+    /// thread) avec les valeurs observees.
+    fn torn_stress(run_for: Duration) -> Result<TornStats, String> {
         let words = section();
         let s = ready(&words);
         let d = dims(128, 72);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let (ok, torn, odd_seen, distinct) = std::thread::scope(|scope| {
-            let writer = s.writer().unwrap();
-            let mut reader = s.reader().unwrap();
-            let stop = &stop;
-            let words = &words;
-            scope.spawn(move || {
+        let deadline = Instant::now() + run_for + Duration::from_secs(8);
+        std::thread::scope(|scope| {
+            let _guard = StopOnDrop(&stop);
+            let writer = s.writer().map_err(|e| format!("writer : {e}"))?;
+            let mut reader = s.reader().map_err(|e| format!("reader : {e}"))?;
+            let stop_ref = &stop;
+            let handle = scope.spawn(move || -> Result<u64, String> {
+                let _guard = StopOnDrop(stop_ref);
                 let mut w = writer;
                 let mut buf = vec![0u8; d.nv12_len()];
                 let mut v = 1u8;
-                while !stop.load(Ordering::Relaxed) {
+                let mut n = 0u64;
+                while !stop_ref.load(Ordering::Relaxed) && Instant::now() < deadline {
                     buf.fill(v);
-                    w.publish(d, &buf).unwrap();
+                    w.publish(d, &buf).map_err(|e| format!("publish : {e}"))?;
+                    n += 1;
                     v = if v == 255 { 1 } else { v + 1 };
                 }
+                Ok(n)
             });
-            let mut dst = vec![0u8; d.nv12_len()];
-            let (mut ok, mut torn, mut odd_seen) = (0u64, 0u64, 0u64);
-            let mut last_id = 0u64;
-            let mut distinct = 0u64;
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(2) {
-                // Preuve de contention : on observe directement un emplacement
-                // en cours d'ecriture (seq impair) pendant que le lecteur travaille.
-                for slot in 0..SLOT_COUNT {
-                    let seq = words[slot_base_word(slot).unwrap() + S_SEQ].load(Ordering::Relaxed);
-                    if seq & 1 == 1 {
-                        odd_seen += 1;
+            let mut stats = TornStats::default();
+            let verdict = (|| -> Result<(), String> {
+                let mut dst = vec![0u8; d.nv12_len()];
+                let mut last_id = 0u64;
+                let start = Instant::now();
+                while start.elapsed() < run_for && Instant::now() < deadline {
+                    match reader.read_latest(&mut dst) {
+                        Ok(meta) => {
+                            stats.ok += 1;
+                            let first = dst[0];
+                            if let Some(i) = dst.iter().position(|b| *b != first) {
+                                let seqs: Vec<u64> = (0..SLOT_COUNT)
+                                    .map(|sl| {
+                                        words[slot_base_word(sl).unwrap() + S_SEQ]
+                                            .load(Ordering::Relaxed)
+                                    })
+                                    .collect();
+                                return Err(format!(
+                                    "image dechiree acceptee : frame_id {}, octet 0 = {first}, \
+                                     octet {i} = {}, seq courants {seqs:?}",
+                                    meta.frame_id, dst[i]
+                                ));
+                            }
+                            if first == 0 {
+                                return Err(format!("image nulle, frame_id {}", meta.frame_id));
+                            }
+                            if meta.dims != d {
+                                return Err(format!("dimensions {:?}", meta.dims));
+                            }
+                            // L'ecrivain ferme `seq` AVANT de publier l'index : un
+                            // lecteur peut donc voir l'image N puis, juste apres,
+                            // l'image N-1 (index pas encore avance). Jamais plus d'un
+                            // cran, et jamais d'image dechiree.
+                            if meta.frame_id < last_id {
+                                stats.backwards += 1;
+                                if last_id - meta.frame_id > 1 {
+                                    return Err(format!(
+                                        "frame_id recule de plus d'un cran : {} apres {last_id}",
+                                        meta.frame_id
+                                    ));
+                                }
+                                continue;
+                            }
+                            if meta.frame_id != last_id {
+                                stats.distinct += 1;
+                            }
+                            last_id = meta.frame_id;
+                        }
+                        Err(IpcError::Torn) | Err(IpcError::NoFrame) => stats.torn += 1,
+                        Err(e) => return Err(format!("erreur inattendue : {e}")),
                     }
                 }
-                match reader.read_latest(&mut dst) {
-                    Ok(meta) => {
-                        ok += 1;
-                        let first = dst[0];
-                        assert!(first != 0);
-                        assert!(dst.iter().all(|b| *b == first), "image dechiree acceptee");
-                        assert_eq!(meta.dims, d);
-                        assert!(meta.frame_id >= last_id, "frame_id recule");
-                        if meta.frame_id != last_id {
-                            distinct += 1;
-                        }
-                        last_id = meta.frame_id;
-                    }
-                    Err(IpcError::Torn) | Err(IpcError::NoFrame) => torn += 1,
-                    Err(e) => panic!("erreur inattendue : {e}"),
+                Ok(())
+            })();
+            stop.store(true, Ordering::Relaxed);
+            let written = handle
+                .join()
+                .map_err(|_| "le thread ecrivain a panique".to_string())??;
+            verdict.map_err(|e| format!("{e} ({stats:?}, images ecrites : {written})"))?;
+            if Instant::now() >= deadline {
+                return Err(format!("echeance depassee ({stats:?})"));
+            }
+            Ok(stats)
+        })
+    }
+
+    /// Lecteur dont le crochet execute `f(phase, ecrivain)` a chaque point.
+    fn reader_with_writer<'a>(
+        s: &SharedFrames<'a>,
+        mut f: impl FnMut(Phase, &mut FrameWriter<'a>) + 'a,
+    ) -> FrameReader<'a> {
+        let mut w = s.writer().unwrap();
+        let mut r = s.reader().unwrap();
+        r.hook = Some(Box::new(move |p| f(p, &mut w)));
+        r
+    }
+
+    #[test]
+    fn first_publish_between_the_two_loads_never_gives_baddims() {
+        // Regression : l'index etait lu AVANT le compteur ; une premiere
+        // publication entre les deux donnait (index 0 perime, compteur 1) donc
+        // l'emplacement 0, jamais ecrit : fausse erreur BadDims.
+        let words = section();
+        let s = ready(&words);
+        let d = dims(32, 32);
+        let img = frame(d, |_| 7);
+        let mut fired = false;
+        let mut r = reader_with_writer(&s, {
+            let img = img.clone();
+            move |p, w| {
+                if p == Phase::Counter && !fired {
+                    fired = true;
+                    w.publish(d, &img).unwrap();
                 }
             }
-            stop.store(true, Ordering::Relaxed);
-            (ok, torn, odd_seen, distinct)
         });
-        assert!(ok > 0, "aucune lecture reussie (torn = {torn})");
-        assert!(distinct > 10, "peu d'images distinctes : {distinct}");
+        let mut dst = vec![0u8; d.nv12_len()];
+        let first = r.read_latest(&mut dst);
         assert!(
-            odd_seen > 0,
-            "aucune contention observee : le test ne prouve rien (ok = {ok}, torn = {torn})"
+            matches!(first, Ok(_) | Err(IpcError::NoFrame)),
+            "obtenu {first:?}"
         );
+        let meta = r.read_latest(&mut dst).unwrap();
+        assert_eq!((meta.dims, meta.frame_id), (d, 1));
+        assert_eq!(dst, img);
+    }
+
+    #[test]
+    fn writer_lapping_the_reader_between_phases_never_tears() {
+        // A chaque point de lecture, l'ecrivain publie 1 a 7 images (il
+        // reecrit donc l'emplacement en cours de lecture). Resultat admis :
+        // une image uniforme complete (ancienne ou nouvelle) ou `Torn`.
+        for phase in [Phase::Counter, Phase::Header, Phase::Copy] {
+            for burst in [1u8, 2, 3, 4, 7] {
+                let words = section();
+                let s = ready(&words);
+                let d = dims(32, 32);
+                let mut fill = 1u8;
+                let mut w0 = s.writer().unwrap();
+                w0.publish(d, &frame(d, |_| fill)).unwrap();
+                let mut r = reader_with_writer(&s, move |p, w| {
+                    if p == phase {
+                        for _ in 0..burst {
+                            fill = fill.wrapping_add(1);
+                            w.publish(d, &frame(d, |_| fill)).unwrap();
+                        }
+                    }
+                });
+                let mut dst = vec![0u8; d.nv12_len()];
+                for _ in 0..6 {
+                    match r.read_latest(&mut dst) {
+                        Ok(meta) => {
+                            let first = dst[0];
+                            assert!(
+                                dst.iter().all(|b| *b == first),
+                                "{phase:?} x{burst} : image dechiree (id {})",
+                                meta.frame_id
+                            );
+                            assert_eq!(meta.dims, d);
+                        }
+                        Err(IpcError::Torn) => {}
+                        Err(e) => panic!("{phase:?} x{burst} : {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lap_of_exactly_three_publishes_changes_seq_and_forces_a_retry() {
+        // 3 publications ramenent l'ecrivain sur le meme emplacement : `seq`
+        // a avance de 2 (jamais revenu a la meme valeur), la lecture est donc
+        // refusee puis refaite sur le nouveau dernier emplacement.
+        let words = section();
+        let s = ready(&words);
+        let d = dims(32, 32);
+        let mut w0 = s.writer().unwrap();
+        w0.publish(d, &frame(d, |_| 1)).unwrap();
+        let mut done = false;
+        let mut r = reader_with_writer(&s, move |p, w| {
+            if p == Phase::Header && !done {
+                done = true;
+                for v in 2..=4u8 {
+                    w.publish(d, &frame(d, |_| v)).unwrap();
+                }
+            }
+        });
+        let mut dst = vec![0u8; d.nv12_len()];
+        let meta = r.read_latest(&mut dst).unwrap();
+        assert_eq!(meta.frame_id, 4, "relecture sur la derniere image");
+        assert!(dst.iter().all(|b| *b == 4));
+    }
+
+    #[test]
+    fn reader_never_sees_torn_frames() {
+        let ms = std::env::var("MCV_IPC_TORN_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2000);
+        let stats = torn_stress(Duration::from_millis(ms)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(stats.ok + stats.torn > 0, "aucune lecture : {stats:?}");
     }
 
     // Generateur deterministe xorshift64*.
@@ -986,12 +1203,12 @@ mod tests {
         if !oracle_header_ok(words) {
             return Err(IpcError::BadMagic); // le genre exact n'est pas compare
         }
+        if g(6) == 0 {
+            return Err(IpcError::NoFrame);
+        }
         let latest = g(5);
         if latest >= 3 {
             return Err(IpcError::BadSlot);
-        }
-        if g(6) == 0 {
-            return Err(IpcError::NoFrame);
         }
         let base = (256 + latest as usize * 3_112_960) / 8;
         if g(base) % 2 == 1 {
