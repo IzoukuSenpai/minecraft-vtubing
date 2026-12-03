@@ -2,9 +2,10 @@
 //!
 //! Developped by AzurHOSTS.com and powered by AzurWare.fr.
 
-use std::mem::{offset_of, size_of};
+use std::mem::offset_of;
 
 use bytemuck::{Pod, Zeroable};
+use glam::camera::rh;
 use glam::{Mat4, Vec3};
 use mcv_avatar::{build_mesh, part_transforms, Pose, Vertex, PART_COUNT};
 use mcv_skin::{Skin, SkinModel, SKIN_SIZE};
@@ -388,8 +389,8 @@ impl Renderer {
         let fov = FOV_Y_DEGREES.to_radians();
         let distance = (FRAME_HEIGHT / 2.0) / (fov / 2.0).tan() / pose.scale;
         let eye = FRAME_CENTER + Vec3::new(0.0, 0.0, distance);
-        let view = Mat4::look_at_rh(eye, FRAME_CENTER, Vec3::Y);
-        let proj = Mat4::perspective_rh(fov, aspect, NEAR, FAR);
+        let view = rh::view::look_at_mat4(eye, FRAME_CENTER, Vec3::Y);
+        let proj = rh::proj::directx::perspective(fov, aspect, NEAR, FAR);
         // Decalage dans le cadre (en coordonnees ecran normalisees), puis miroir.
         let shift = Mat4::from_translation(Vec3::new(pose.x, pose.y, 0.0));
         let flip = if mirror {
